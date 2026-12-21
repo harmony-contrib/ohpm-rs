@@ -107,6 +107,7 @@ pub async fn symlink_phase(ctx: &StoreContext, graph: &DependencyGraph) -> Resul
     let state = Mutex::new(SymlinkerState::default());
     // preWalk: `deleteUselessDirectDepLinks` per module root.
     for (module_root, root) in &graph.roots {
+        ctx.progress.check()?;
         let keep: Vec<String> = root.requirements.keys().cloned().collect();
         let dir = module_root.join(MY_MODULES);
         delete_useless_links(&dir, &|name| keep.iter().any(|k| k == name))?;
@@ -114,6 +115,7 @@ pub async fn symlink_phase(ctx: &StoreContext, graph: &DependencyGraph) -> Resul
     // walk over the flat graph.
     let nodes = graph.flat_graph();
     for node in nodes {
+        ctx.progress.check()?;
         symlink_node(ctx, graph, &state, &node)?;
     }
     // postWalk: `symlinkCompatibleModules`.
@@ -128,6 +130,7 @@ pub async fn symlink_phase(ctx: &StoreContext, graph: &DependencyGraph) -> Resul
             .join(PM_DIR)
             .join(MY_MODULES);
         for name in graph.max_satisfying_names() {
+            ctx.progress.check()?;
             let Some(node) = graph.pick_max_version(&name).ok() else {
                 continue;
             };

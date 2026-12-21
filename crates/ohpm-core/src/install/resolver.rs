@@ -29,6 +29,7 @@ use crate::registry::RegistryClient;
 /// The shared resolver state (mirrors `PackageLockerManager` + the metadata
 /// fetchers). One instance per install run.
 pub struct Resolver {
+    pub(super) progress: super::Progress,
     pub client: RegistryClient,
     pub config: Config,
     pub project_root: PathBuf,
@@ -142,6 +143,7 @@ impl Resolver {
             || config.get_bool(crate::config::default::types::RESOLVE_CONFLICT_STRICT);
         let strict_mode = config.get_bool(crate::config::default::types::RESOLVE_CONFLICT_STRICT);
         Ok(Resolver {
+            progress: super::Progress::default(),
             client,
             config,
             project_root,
@@ -335,7 +337,9 @@ impl Resolver {
             lockers.values().cloned().collect()
         };
         for mut locker in flushed {
-            locker.flush()?;
+            if locker.flush_if_needed()? {
+                self.progress.change(|c| c.lockfiles_written += 1);
+            }
         }
         self.mtime_cache.lock().await.save()?;
         Ok(())
@@ -954,6 +958,8 @@ impl Resolver {
                     // the pinned commit.
                     let sub = crate::install::git::sub_dir_of(&query);
                     let tmp = self.project_root.join(MY_MODULES).join(".tmp").join(format!("git-{}", uuid::Uuid::new_v4().simple()));
+                    self.progress.stage(super::InstallStage::Fetching)?;
+                    self.progress.change(|c| c.store_started = true);
                     std::fs::create_dir_all(tmp.parent().unwrap())?;
                     let repo = crate::install::git::fetch_repo(&url, &tmp)?;
                     // The store key includes the subdirectory; the Git object id does not.
@@ -968,6 +974,8 @@ impl Resolver {
                 // Fresh resolution: clone once, resolve the ref locally, and
                 // materialize the pinned commit's tree into the store.
                 let tmp = self.project_root.join(MY_MODULES).join(".tmp").join(format!("git-{}", uuid::Uuid::new_v4().simple()));
+                self.progress.stage(super::InstallStage::Fetching)?;
+                self.progress.change(|c| c.store_started = true);
                 std::fs::create_dir_all(tmp.parent().unwrap())?;
                 let repo = crate::install::git::fetch_repo(&url, &tmp)?;
                 let commit = crate::install::git::GitCommitResolver::new(&repo).resolve(&query)?;
@@ -1258,11 +1266,13 @@ impl Resolver {
     /// `SourceCodeMetadataFetcherImpl.fetch` — read the manifest from a local
     /// directory.
     async fn fetch_source_code(&self, name: &str, parsed: &Spec, where_dir: &Path) -> Result<Packument> {
+        self.progress.stage(super::InstallStage::Fetching)?;
         let path = crate::workspace::resolve_file_spec(where_dir, &format!("file:{}", parsed.fetch_spec));
         if !path.exists() {
             return Err(OhpmError::fetcher_source_code_fetch_failed(&path));
         }
         let manifest = read_manifest_from_dir(&path)?;
+        self.progress.stage(super::InstallStage::Verifying)?;
         if manifest.name.is_empty() {
             return Err(OhpmError::install_field_is_empty("name"));
         }

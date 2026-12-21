@@ -505,11 +505,16 @@ impl Locker {
     /// when the file existed or packages are non-empty). Empty dependency
     /// maps are dropped at serialization time.
     pub fn flush(&mut self) -> Result<()> {
+        self.flush_if_needed().map(|_| ())
+    }
+
+    pub(super) fn flush_if_needed(&mut self) -> Result<bool> {
         self.prune();
         if !self.was_present && self.lockfile.packages.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        write_lockfile(&self.module_root.join(&self.lock_name), &self.lockfile)
+        write_lockfile(&self.module_root.join(&self.lock_name), &self.lockfile)?;
+        Ok(true)
     }
 
     pub(super) fn prune(&mut self) {

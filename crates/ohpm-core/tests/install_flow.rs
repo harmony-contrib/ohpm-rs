@@ -1532,3 +1532,6 @@ async fn frozen_install_checks_before_hooks_and_downloads() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), manifest);
     assert_eq!(capture.lock().unwrap().packument_gets.len(), 2);
 }
+
+#[path = "install_flow/progress.rs"]
+mod progress;
