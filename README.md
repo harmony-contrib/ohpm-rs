@@ -279,6 +279,27 @@ ohpm-rs doctor
 The CLI itself uses `bpaf` and `owo-colors` (migrated from `clap`), matching
 the `ohrs` implementation.
 
+## Searching a module's registry
+
+Create one `ohpm_core::registry::RegistrySearch::from_config(&config)?`
+per selected module. Call `session.search("@corp/ui", 1, 20).await?`
+with a keyword, scope or scoped name and positive page and size values.
+The first registry for the matching scope takes precedence over the
+module's first default registry. The official registry uses the public
+OHPM index. Other registries use `api/packages/search` under their base
+URL. Each page reports the actual endpoint, packages and an optional
+total. When neither pages nor total is available, a full page suggests
+another page may exist.
+
+The session reuses proxy and CA settings. Only an exact private registry
+match can send its configured `:_read_auth` value. Search disables redirects
+and ignores global environment tokens and publish credentials. Treat
+`SearchAuthError` as a prompt to check the registry's read credentials.
+On module changes call `session.cancel()`, create a new session and discard
+pages whose `session_id` differs from the new `session.id()`. Cancellation
+returns `SearchCancelled`. Drop a single search future to stop just that
+request.
+
 ## Architecture
 
 A cargo workspace with three crates:

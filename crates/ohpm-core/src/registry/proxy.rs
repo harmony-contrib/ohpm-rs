@@ -8,6 +8,12 @@ use crate::config::{default::types, Config};
 
 /// Build a `reqwest::Client` from ohpm config plus standard proxy env vars.
 pub fn build_client(config: &Config) -> crate::Result<reqwest::Client> {
+    client_builder(config)?
+        .build()
+        .map_err(|e| crate::OhpmError::new("ClientBuildError", e.to_string()))
+}
+
+pub(super) fn client_builder(config: &Config) -> crate::Result<reqwest::ClientBuilder> {
     let strict_ssl = config.get_bool(types::STRICT_SSL);
 
     let mut builder = reqwest::Client::builder()
@@ -76,10 +82,7 @@ pub fn build_client(config: &Config) -> crate::Result<reqwest::Client> {
         (None, None) => {}
     }
 
-    let client = builder
-        .build()
-        .map_err(|e| crate::OhpmError::new("ClientBuildError", e.to_string()))?;
-    Ok(client)
+    Ok(builder)
 }
 
 fn env_or(name: &str) -> String {
