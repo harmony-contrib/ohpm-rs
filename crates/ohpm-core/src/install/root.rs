@@ -5,6 +5,8 @@
 //! `lib/core/package/updatePackageJson.js` and
 //! `lib/core/install/service/updateCommandLineInputDependencies.js`.
 
+mod manifest_edit;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -400,12 +402,20 @@ pub fn update_pkg_json(
     {
         return Ok(false);
     }
-    if let Some(obj) = manifest.as_object_mut() {
-        obj.insert("dependencies".to_string(), serde_json::to_value(deps).unwrap());
-        obj.insert("devDependencies".to_string(), serde_json::to_value(dev_deps).unwrap());
-        obj.insert("dynamicDependencies".to_string(), serde_json::to_value(dynamic_deps).unwrap());
+    let edited = manifest_edit::edit(
+        &text,
+        &mut manifest,
+        [
+            ("dependencies", deps),
+            ("devDependencies", dev_deps),
+            ("dynamicDependencies", dynamic_deps),
+        ],
+        cli_input_names,
+    )?;
+    if edited == text {
+        return Ok(false);
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&manifest)?)?;
+    std::fs::write(&path, edited)?;
     Ok(true)
 }
 
@@ -508,7 +518,7 @@ mod tests {
         assert!(written);
         let text = fs::read_to_string(dir.path().join(MY_PACKAGE_JSON)).unwrap();
         assert!(text.contains("\"foo\": \"^1.2.3\""));
-        assert!(text.contains("\"devDependencies\": {}"));
+        assert!(text.contains("devDependencies: {}"));
         // Unchanged → no rewrite.
         let written2 = update_pkg_json(dir.path(), &root.requirements, &opts, Some(&names)).unwrap();
         assert!(!written2);
