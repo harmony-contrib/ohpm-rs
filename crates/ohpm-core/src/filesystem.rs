@@ -57,14 +57,14 @@ impl<'a> DirectoryLink<'a> {
     }
 
     #[cfg(windows)]
-    fn is_directory_link(metadata: &fs::Metadata) -> bool {
+    pub(crate) fn is_directory_link(metadata: &fs::Metadata) -> bool {
         use std::os::windows::fs::MetadataExt;
         // FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, including dangling junctions.
         metadata.file_attributes() & 0x410 == 0x410
     }
 
     #[cfg(not(windows))]
-    fn is_directory_link(_metadata: &fs::Metadata) -> bool {
+    pub(crate) fn is_directory_link(_metadata: &fs::Metadata) -> bool {
         false
     }
 

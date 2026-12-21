@@ -576,9 +576,10 @@ The existing `pack(source, output)` and the default options retain the
 original selection rules. Set exclusions explicitly for a reviewed export.
 
 ```rust
-use ohpm_core::pack::PackOptions;
+use ohpm_core::pack::{LinkPolicy, PackOptions};
 
 let mut options = PackOptions::default();
+options.link_policy = LinkPolicy::WithinModule;
 options.exclude_local_config = true;
 options.exclude_credentials = true;
 options.exclude_output_dir = true;
@@ -605,6 +606,24 @@ ignore rules, manifest and file contents. On `PackPlanStale`, request a
 new preview. Both reviewed and immediate writes replace the destination
 only after the compressed archive is complete. For an immediate export
 with exclusions, call `options.pack(source, output)`.
+
+### Selecting a link policy
+
+Set `options.link_policy` before preview or immediate export. The canonical
+directory selected as `source` defines the module boundary. The policy also
+covers the manifest, `.ohpmignore` and Windows directory junctions.
+
+- `LinkPolicy::Follow` preserves the default. It can archive files from
+  outside the module and skips broken links and cycles.
+- `LinkPolicy::Reject` fails on encountered links.
+- `LinkPolicy::WithinModule` follows links to files or directories whose
+  resolved targets are inside the module. It rejects broken links, cycles
+  and targets outside the module.
+
+A `PackLinkError` identifies the module-relative path and reason. If a link
+becomes invalid after preview, `plan.write()` returns `PackPlanStale` with
+the reason and leaves any previous archive in place. Keep the source tree
+stable during a write. Validation runs before archiving.
 
 ## Workspace mode
 
