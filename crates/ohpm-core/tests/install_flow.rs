@@ -421,6 +421,76 @@ async fn fresh_install_layout_and_lockfile() {
 }
 
 #[tokio::test]
+async fn incremental_add_preserves_unrequested_declarations() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::new();
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (registry, _) = sample_registry(work.path());
+    let (addr, _, _) = spawn_mock(registry).await;
+    let cfg = load_config(home.path(), &addr, cache.path());
+    for name in ["dynamic", "extra"] {
+        std::fs::create_dir_all(work.path().join(name)).unwrap();
+        let path = work.path().join(name).join("oh-package.json5");
+        std::fs::write(path, format!("{{name:'{name}',version:'1.0.0'}}")).unwrap();
+    }
+
+    for (save, lockfile_only) in [(true, false), (true, true), (false, false), (false, true)] {
+        let prefix = work.path().join(format!("entry-{save}-{lockfile_only}"));
+        std::fs::create_dir_all(&prefix).unwrap();
+        let path = prefix.join("oh-package.json5");
+        let original = r#"{
+            name: 'entry', version: '1.0.0',
+            dependencies: {'@ohos/bar': '~1.0.0'},
+            devDependencies: {unittest: '1.0.0'},
+            dynamicDependencies: {dynamic: 'file:../dynamic'}
+        }"#;
+        std::fs::write(&path, original).unwrap();
+        let opts = InstallOptions {
+            lockfile_only,
+            save,
+            ..Default::default()
+        };
+        run_install(
+            &cfg,
+            &prefix,
+            &["@ohos/foo".into(), "file:../extra".into()],
+            &opts,
+        )
+        .await
+        .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        if !save {
+            assert_eq!(original, after);
+            continue;
+        }
+        let manifest: Value = json5::from_str(&after).unwrap();
+        assert_eq!(manifest["dependencies"]["@ohos/bar"], "~1.0.0");
+        assert_eq!(manifest["dependencies"]["@ohos/foo"], "^1.2.3");
+        assert_eq!(manifest["dependencies"]["extra"], "file:../extra");
+        assert_eq!(manifest["devDependencies"]["unittest"], "1.0.0");
+        assert_eq!(
+            manifest["dynamicDependencies"]["dynamic"],
+            "file:../dynamic"
+        );
+
+        let opts = InstallOptions {
+            save_dev: true,
+            ..opts
+        };
+        run_install(&cfg, &prefix, &["@ohos/foo".into()], &opts)
+            .await
+            .unwrap();
+        let moved: Value = json5::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(moved["dependencies"].get("@ohos/foo").is_none());
+        assert_eq!(moved["devDependencies"]["@ohos/foo"], "^1.2.3");
+        assert_eq!(moved["devDependencies"]["unittest"], "1.0.0");
+        assert_eq!(moved["dependencies"]["extra"], "file:../extra");
+    }
+}
+
+#[tokio::test]
 async fn cli_input_saves_resolved_version() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     init_test_logger();
