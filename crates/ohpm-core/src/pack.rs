@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::constants::{HAR_SUFFIX, MY_PACKAGE_JSON};
 use crate::error::{OhpmError, Result};
+use crate::filesystem::DirectoryLink;
 use crate::package::Manifest;
 use crate::paths::PackagePath;
 use crate::publish::validate;
@@ -119,10 +120,79 @@ pub fn pack(source: &Path, output_dir: &Path) -> Result<PackOutcome> {
     PackOptions::default().pack(source, output_dir)
 }
 
+/// Policy for symbolic links and directory junctions found under the selected root.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum LinkPolicy {
+    /// Follow targets anywhere and skip broken links and cycles (legacy behavior).
+    #[default]
+    Follow,
+    /// Fail on any encountered link, including a link to another module file.
+    Reject,
+    /// Require a resolvable target inside the canonical module directory.
+    WithinModule,
+}
+
+impl LinkPolicy {
+    fn error(rel: &str, reason: &str) -> OhpmError {
+        OhpmError::new("PackLinkError", format!("{rel}: {reason}"))
+    }
+
+    /// None means a broken link skipped in compatibility mode.
+    fn resolve(
+        self,
+        root: &Path,
+        path: &Path,
+        rel: &str,
+        metadata: &std::fs::Metadata,
+    ) -> Result<Option<PathBuf>> {
+        if !metadata.file_type().is_symlink() && !DirectoryLink::is_directory_link(metadata) {
+            return Ok(Some(path.to_owned()));
+        }
+        if self == Self::Reject {
+            return Err(Self::error(rel, "links are disabled"));
+        }
+        let target = match PackagePath::canonicalize(path) {
+            Ok(target) => target,
+            Err(_) if self == Self::Follow => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Self::error(rel, "broken link"));
+            }
+            Err(e) => {
+                return Err(Self::error(
+                    rel,
+                    &format!("cannot resolve link (cycle or inaccessible target): {e}"),
+                ));
+            }
+        };
+        if self == Self::WithinModule && !target.starts_with(root) {
+            return Err(Self::error(rel, "link target is outside the module"));
+        }
+        Ok(Some(target))
+    }
+
+    // The manifest and ignore file are read before the walker visits their entries.
+    fn control_file(self, root: &Path, name: &str) -> Result<PathBuf> {
+        let path = root.join(name);
+        if self == Self::Follow {
+            return Ok(path);
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => self
+                .resolve(root, &path, name, &meta)?
+                .ok_or_else(|| Self::error(name, "broken link")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 /// Additional exclusions are opt-in for compatibility with existing packages.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct PackOptions {
+    /// Applied before reading control files and during both preview and export.
+    pub link_policy: LinkPolicy,
     /// Skip local environment and registry settings at every depth.
     pub exclude_local_config: bool,
     /// Skip registry credentials, key files and keystores by name.
@@ -261,7 +331,7 @@ struct Inventory {
 
 impl Inventory {
     fn scan(source: &Path, output: &Path, options: &PackOptions) -> Result<Self> {
-        let manifest_path = source.join(MY_PACKAGE_JSON);
+        let manifest_path = options.link_policy.control_file(source, MY_PACKAGE_JSON)?;
         let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
             OhpmError::new(
                 "ManifestNotFound",
@@ -275,7 +345,7 @@ impl Inventory {
         let manifest = Manifest::from_json5(&text)?;
         validate::validate_manifest_basics(&manifest)?;
         let flat_name = manifest.name.replace('/', "-").replace('@', "");
-        let ignore = source.join(".ohpmignore");
+        let ignore = options.link_policy.control_file(source, ".ohpmignore")?;
         let rules = match std::fs::read_to_string(&ignore) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -370,15 +440,11 @@ impl Walker<'_> {
                 format!("{prefix}/{name}")
             };
             let meta = std::fs::symlink_metadata(&path)?;
-            let target = if meta.file_type().is_symlink() {
-                let Ok(target) = PackagePath::canonicalize(&path) else {
-                    log::warn!("skip broken symlink {rel} while packing");
-                    self.inventory.excluded.insert(rel, Exclusion::BrokenLink);
-                    continue;
-                };
-                target
-            } else {
-                path.clone()
+            let policy = self.options.link_policy;
+            let Some(target) = policy.resolve(&self.chain[0], &path, &rel, &meta)? else {
+                log::warn!("skip broken symlink {rel} while packing");
+                self.inventory.excluded.insert(rel, Exclusion::BrokenLink);
+                continue;
             };
             let is_dir = target.is_dir();
             let reason = if self
@@ -402,6 +468,9 @@ impl Walker<'_> {
             } else if self.matcher.is_ignored(&rel, is_dir) {
                 Some(Exclusion::IgnoreFile)
             } else if is_dir && self.chain.contains(&target) {
+                if policy != LinkPolicy::Follow {
+                    return Err(LinkPolicy::error(&rel, "directory link cycle"));
+                }
                 Some(Exclusion::Cycle)
             } else {
                 None
