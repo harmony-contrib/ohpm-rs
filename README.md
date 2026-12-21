@@ -540,6 +540,43 @@ Packaging rules (hvigor conventions):
   depth).
 - `publish`/`prepublish` accept a directory input and pack it first.
 
+### Review an archive before writing it
+
+`ohpm_core::pack::PackOptions` lets an IDE request a read-only plan.
+The existing `pack(source, output)` and the default options retain the
+original selection rules. Set exclusions explicitly for a reviewed export.
+
+```rust
+use ohpm_core::pack::PackOptions;
+
+let mut options = PackOptions::default();
+options.exclude_local_config = true;
+options.exclude_credentials = true;
+options.exclude_output_dir = true;
+let plan = options.preview(source, output)?;
+for entry in plan.entries() {
+    println!("{entry}");
+}
+for (path, reason) in plan.excluded() {
+    println!("{path} {reason:?}");
+}
+// After confirmation, write to plan.har_path().
+let outcome = plan.write()?;
+```
+
+The plan lists sorted `package/…` paths and one reason per excluded file
+or subtree. Local settings include registry RC files, `local.properties`
+and `.env` files. Credential filters cover registry RC files, common SSH
+and netrc names, key files and keystores. These are filename filters.
+Review the list for project-specific secrets and use `.ohpmignore` for
+other names. A distinct output subtree can be excluded even if populated.
+
+Preview creates no directory or HAR. Writing rechecks the selection,
+ignore rules, manifest and file contents. On `PackPlanStale`, request a
+new preview. Both reviewed and immediate writes replace the destination
+only after the compressed archive is complete. For an immediate export
+with exclusions, call `options.pack(source, output)`.
+
 ## Workspace mode
 
 A monorepo is identified by an **`ohpm-workspace.yaml`** at the workspace root
