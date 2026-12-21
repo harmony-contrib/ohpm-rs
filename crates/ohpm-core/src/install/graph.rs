@@ -310,12 +310,23 @@ async fn build_graphs_mode(
         let faults = faults.clone();
         workers.spawn(async move {
             loop {
-                if error_flag.load(Ordering::SeqCst) {
+                if error_flag.load(Ordering::SeqCst) || resolver.progress.check().is_err() {
                     return;
                 }
                 let task = queue.lock().await.pop_front();
                 let Some(task) = task else { return };
-                if let Err(e) = run_task(&graph, &resolver, &queue, task, retry_times, retry_interval_ms, project.as_ref(), installed, &faults).await {
+                let work = run_task(
+                    &graph,
+                    &resolver,
+                    &queue,
+                    task,
+                    retry_times,
+                    retry_interval_ms,
+                    project.as_ref(),
+                    installed,
+                    &faults,
+                );
+                if let Err(e) = resolver.progress.interruptible(work).await {
                     error_flag.store(true, Ordering::SeqCst);
                     let mut guard = first_error.lock().await;
                     if guard.is_none() {
@@ -330,6 +341,7 @@ async fn build_graphs_mode(
         let _ = res;
     }
 
+    resolver.progress.check()?;
     let error = first_error.lock().await.take();
     if let Some(e) = error {
         return Err(e);

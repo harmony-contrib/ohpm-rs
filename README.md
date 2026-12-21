@@ -79,6 +79,35 @@ A v3 lock records a shared specifier map. Changes that leave all resolved
 entries identical, such as moving a declaration between groups, cannot be
 distinguished from that map alone.
 
+### Observing and cancelling dependency operations
+
+In `ohpm_core::install`, use a fresh `InstallControl` per operation. The
+original free functions and `InstallOptions` are unchanged.
+
+```rust,ignore
+let control = InstallControl::default().with_listener(move |event| {
+    let _ = ui_events.send(event);
+});
+let cancel = control.clone(); // Give this handle to the cancel button.
+let outcome = control.install(&client, &config, prefix, &args, &options).await;
+```
+
+The same arguments work for `control.update` and `control.uninstall`.
+Listeners run synchronously and serially. Forward events to the UI without
+blocking. Stages reflect work actually performed. Fetching and verification
+can interleave for concurrent packages and cache hits. Only linking has
+a known module count. Lockfile-only mode skips store placement and linking.
+Events contain no package names, URLs, credentials or error messages.
+
+Call `cancel.cancel()` and keep awaiting the result. Cancellation interrupts
+network and lock waits and stops new work. Running hooks, Git operations
+and filesystem placements finish at safe boundaries. The last cancellation
+point is the start of `Persisting`. Once metadata writes begin, the operation
+continues to completion or failure. Cancellation returns `InstallCancelled`.
+Each operation emits one `Finished` event with its status and a summary of
+hooks, cache, store, links and metadata. Completed effects are retained.
+A cancelled operation can be retried with a new control.
+
 ## Creating packages and projects (`init`)
 
 `ohpm-rs init` writes an `oh-package.json5` by default and can scaffold a

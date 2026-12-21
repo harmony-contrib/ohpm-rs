@@ -30,7 +30,18 @@ impl HookEvent {
 /// `ScriptRunner.runHook` — run the matching hook script of every module
 /// root; a missing `hooks` section is a no-op, a non-zero exit is `HookFail`.
 pub fn run_hooks(module_roots: &[&Path], event: HookEvent) -> Result<()> {
+    run_observed(module_roots, &super::Progress::default(), event)
+}
+
+pub(super) fn run_observed(
+    module_roots: &[&Path],
+    progress: &super::Progress,
+    event: HookEvent,
+) -> Result<()> {
     for module_root in module_roots {
+        if matches!(event, HookEvent::PreInstall | HookEvent::PreUninstall) {
+            progress.check()?;
+        }
         let manifest_path = module_root.join(MY_PACKAGE_JSON);
         let Ok(text) = std::fs::read_to_string(&manifest_path) else {
             continue;
@@ -50,6 +61,9 @@ pub fn run_hooks(module_roots: &[&Path], event: HookEvent) -> Result<()> {
             .args(["-c", command])
             .current_dir(module_root)
             .status();
+        if status.is_ok() {
+            progress.change(|c| c.hooks_started += 1);
+        }
         match status {
             Ok(s) if s.success() => {}
             Ok(s) => return Err(OhpmError::hook_fail(module_root, event.name(), s.code())),

@@ -21,6 +21,7 @@ pub mod parameter;
 pub mod node;
 pub mod overrides;
 pub mod packument;
+mod progress;
 pub mod resolver;
 pub mod root;
 pub mod semver;
@@ -35,6 +36,8 @@ use std::sync::Arc;
 use crate::config::{default::types, Config};
 use crate::error::{OhpmError, Result};
 use crate::registry::RegistryClient;
+use progress::Progress;
+pub use progress::{InstallChanges, InstallControl, InstallEvent, InstallStage, InstallStatus};
 use root::InstallCommand;
 
 /// `ohpm install` options (mirrors `lib/core/install/common/definitions.js`).
@@ -145,14 +148,9 @@ pub async fn install(
     args: &[String],
     opts: &InstallOptions,
 ) -> Result<InstallOutcome> {
-    // The pipeline checks each requested name against the source declarations
-    // before resolution. Other dependencies can still use parameterFile.
-    let outcome = run_pipeline(client, config, prefix, args, opts, InstallCommand::Install).await?;
-    Ok(InstallOutcome {
-        module_roots: outcome.module_roots,
-        installed: outcome.installed,
-        cli_input_names: outcome.cli_input_names,
-    })
+    InstallControl::default()
+        .install(client, config, prefix, args, opts)
+        .await
 }
 
 /// `core/install/service/update.js` — `updateSymlink`.
@@ -163,18 +161,9 @@ pub async fn update(
     args: &[String],
     opts: &InstallOptions,
 ) -> Result<UpdateOutcome> {
-    valid_cli_options("update", opts)?;
-    // `PackageUtil.parse` — update arguments must not carry versions.
-    for raw in args {
-        if let Some(version) = root::parse_cli_pkg_version(raw) {
-            return Err(OhpmError::update_has_version(&version));
-        }
-    }
-    let outcome = run_pipeline(client, config, prefix, args, opts, InstallCommand::Update).await?;
-    Ok(UpdateOutcome {
-        module_roots: outcome.module_roots,
-        installed: outcome.installed,
-    })
+    InstallControl::default()
+        .update(client, config, prefix, args, opts)
+        .await
 }
 
 /// `core/install/service/uninstall.js` — `uninstallSymlink`.
@@ -185,25 +174,119 @@ pub async fn uninstall(
     args: &[String],
     opts: &InstallOptions,
 ) -> Result<UninstallOutcome> {
-    if args.is_empty() {
-        return Err(OhpmError::uninstall_no_pkg());
+    InstallControl::default()
+        .uninstall(client, config, prefix, args, opts)
+        .await
+}
+
+impl InstallControl {
+    /// Install with progress and cooperative cancellation.
+    pub async fn install(
+        &self,
+        client: &RegistryClient,
+        config: &Config,
+        prefix: &Path,
+        args: &[String],
+        opts: &InstallOptions,
+    ) -> Result<InstallOutcome> {
+        self.observe(|progress| async move {
+            // The pipeline checks each requested name against the source declarations
+            // before resolution. Other dependencies can still use parameterFile.
+            let outcome = run_pipeline(
+                client,
+                config,
+                prefix,
+                args,
+                opts,
+                Some(InstallCommand::Install),
+                &progress,
+            )
+            .await?;
+            Ok(InstallOutcome {
+                module_roots: outcome.module_roots,
+                installed: outcome.installed,
+                cli_input_names: outcome.cli_input_names,
+            })
+        })
+        .await
     }
-    for raw in args {
-        if let Some(version) = root::parse_cli_pkg_version(raw) {
-            return Err(OhpmError::uninstall_has_version(&version));
-        }
+
+    /// Update with progress and cooperative cancellation.
+    pub async fn update(
+        &self,
+        client: &RegistryClient,
+        config: &Config,
+        prefix: &Path,
+        args: &[String],
+        opts: &InstallOptions,
+    ) -> Result<UpdateOutcome> {
+        self.observe(|progress| async move {
+            valid_cli_options("update", opts)?;
+            // `PackageUtil.parse` — update arguments must not carry versions.
+            for raw in args {
+                if let Some(version) = root::parse_cli_pkg_version(raw) {
+                    return Err(OhpmError::update_has_version(&version));
+                }
+            }
+            let outcome = run_pipeline(
+                client,
+                config,
+                prefix,
+                args,
+                opts,
+                Some(InstallCommand::Update),
+                &progress,
+            )
+            .await?;
+            Ok(UpdateOutcome {
+                module_roots: outcome.module_roots,
+                installed: outcome.installed,
+            })
+        })
+        .await
     }
-    // `uninstallSymlink` forces all save kinds so the manifest rewrite removes
-    // the uninstalled packages from every dependency map.
-    let mut opts = opts.clone();
-    opts.save_dynamic = true;
-    opts.save_dev = true;
-    opts.save_prod = true;
-    let outcome = run_pipeline(client, config, prefix, args, &opts, InstallCommand::Uninstall).await?;
-    Ok(UninstallOutcome {
-        module_roots: outcome.module_roots,
-        installed: outcome.installed,
-    })
+
+    /// Uninstall with progress and cooperative cancellation.
+    pub async fn uninstall(
+        &self,
+        client: &RegistryClient,
+        config: &Config,
+        prefix: &Path,
+        args: &[String],
+        opts: &InstallOptions,
+    ) -> Result<UninstallOutcome> {
+        self.observe(|progress| async move {
+            if args.is_empty() {
+                return Err(OhpmError::uninstall_no_pkg());
+            }
+            for raw in args {
+                if let Some(version) = root::parse_cli_pkg_version(raw) {
+                    return Err(OhpmError::uninstall_has_version(&version));
+                }
+            }
+            // `uninstallSymlink` forces all save kinds so the manifest rewrite removes
+            // the uninstalled packages from every dependency map.
+            let mut opts = opts.clone();
+            opts.save_dynamic = true;
+            opts.save_dev = true;
+            opts.save_prod = true;
+            let outcome = run_pipeline(
+                client,
+                config,
+                prefix,
+                args,
+                &opts,
+                Some(InstallCommand::Uninstall),
+                &progress,
+            )
+            .await?;
+            Ok(UninstallOutcome {
+                module_roots: outcome.module_roots,
+                installed: outcome.installed,
+            })
+        })
+        .await
+    }
 }
 
 /// `OptionValid.js` — `validInstallOptions`/`validUnInstallOptions`/
@@ -282,6 +365,7 @@ fn save_cli_input_packages(
     cli_input_names: &[String],
     prefix: &Path,
     opts: &InstallOptions,
+    progress: &Progress,
 ) -> Result<()> {
     if cli_input_names.is_empty() {
         return Ok(());
@@ -293,21 +377,11 @@ fn save_cli_input_packages(
     if let Some(updated) =
         root::update_command_line_input_dependencies(graph, cli_input_names, prefix)?
     {
-        root::update_pkg_json(prefix, &updated, opts, Some(cli_input_names))?;
+        if root::update_pkg_json(prefix, &updated, opts, Some(cli_input_names))? {
+            progress.change(|c| c.manifests_written += 1);
+        }
     }
     Ok(())
-}
-
-/// The shared pipeline (`installModules` + the per-command wrapper steps).
-async fn run_pipeline(
-    client: &RegistryClient,
-    config: &Config,
-    prefix: &Path,
-    args: &[String],
-    opts: &InstallOptions,
-    command: InstallCommand,
-) -> Result<PipelineOutcome> {
-    run_pipeline_inner(client, config, prefix, args, opts, command, false).await
 }
 
 /// Validate an install without running hooks, fetching packages or writing files.
@@ -322,28 +396,31 @@ pub async fn check_frozen_lockfile(
         frozen_lockfile: true,
         ..opts.clone()
     };
-    run_pipeline_inner(
+    run_pipeline(
         client,
         config,
         prefix,
         &[],
         &opts,
-        InstallCommand::Install,
-        true,
+        None,
+        &Progress::default(),
     )
     .await?;
     Ok(())
 }
 
-async fn run_pipeline_inner(
+async fn run_pipeline(
     client: &RegistryClient,
     config: &Config,
     prefix: &Path,
     args: &[String],
     opts: &InstallOptions,
-    command: InstallCommand,
-    check_only: bool,
+    command: Option<InstallCommand>,
+    progress: &Progress,
 ) -> Result<PipelineOutcome> {
+    let check_only = command.is_none();
+    let command = command.unwrap_or(InstallCommand::Install);
+    progress.stage(InstallStage::Resolving)?;
     if opts.frozen_lockfile {
         valid_cli_options("install", opts)?;
         if command != InstallCommand::Install || !args.is_empty() {
@@ -368,7 +445,9 @@ async fn run_pipeline_inner(
     let _lock = if check_only {
         None
     } else {
-        filelock::OhpmLock::acquire(config, prefix).await?
+        progress
+            .interruptible(filelock::OhpmLock::acquire(config, prefix))
+            .await?
     };
 
     // 1. module roots + project root (build-profile based). The `install_all`
@@ -403,13 +482,15 @@ async fn run_pipeline_inner(
     if !opts.lockfile_only && !opts.frozen_lockfile {
         match command {
             InstallCommand::Install | InstallCommand::Update => {
-                hooks::run_hooks(&root_refs, hooks::HookEvent::PreInstall)?;
+                hooks::run_observed(&root_refs, progress, hooks::HookEvent::PreInstall)?;
             }
             InstallCommand::Uninstall => {
-                hooks::run_hooks(&root_refs, hooks::HookEvent::PreUninstall)?;
+                hooks::run_observed(&root_refs, progress, hooks::HookEvent::PreUninstall)?;
             }
         }
     }
+
+    progress.check()?;
 
     // 2. root nodes + CLI input (`getRootNodeForInstallation`: UPDATE with
     // `--all-modules`, or the prefix module, gets the CLI input handling).
@@ -435,11 +516,13 @@ async fn run_pipeline_inner(
     if opts.frozen_lockfile {
         resolver.freeze(&module_roots)?;
     }
+    resolver.progress = progress.clone();
     let resolver = Arc::new(resolver);
     let mut roots: Vec<(PathBuf, Arc<node::Node>)> = Vec::new();
     let mut cli_input_names = Vec::new();
     let handle_cli_on_all = command == InstallCommand::Update && opts.all_modules;
     for module_root in &module_roots {
+        progress.check()?;
         let mut root = root::get_root_node(module_root, opts.link, project.as_ref(), parameter.as_ref())?;
         // Target mode: the module manifest may come from the dependencyMap.
         if let Some(manifest) = targets.target_module_manifest(module_root) {
@@ -510,6 +593,7 @@ async fn run_pipeline_inner(
     // 3. graph build — one graph per module root (mirrors installMultiModules).
     let mut graphs = Vec::new();
     for (module_root, root) in &roots {
+        progress.check()?;
         let graph = graph::build_graphs(
             &resolver,
             vec![(module_root.clone(), root.clone())],
@@ -576,6 +660,7 @@ async fn run_pipeline_inner(
     case_alarm.print();
 
     if opts.frozen_lockfile {
+        progress.stage(InstallStage::Verifying)?;
         resolver.verify_frozen().await?;
         if check_only {
             return Ok(PipelineOutcome {
@@ -584,7 +669,7 @@ async fn run_pipeline_inner(
                 cli_input_names,
             });
         }
-        hooks::run_hooks(&root_refs, hooks::HookEvent::PreInstall)?;
+        hooks::run_observed(&root_refs, progress, hooks::HookEvent::PreInstall)?;
         resolver.materialize_frozen_git().await?;
     }
 
@@ -595,8 +680,9 @@ async fn run_pipeline_inner(
     // the command line are still recorded in `oh-package.json5`; nothing else
     // in the manifest is rewritten.
     if opts.lockfile_only {
+        progress.stage(InstallStage::Persisting)?;
         if command == InstallCommand::Install {
-            save_cli_input_packages(&graphs, &cli_input_names, prefix, opts)?;
+            save_cli_input_packages(&graphs, &cli_input_names, prefix, opts, progress)?;
         }
         resolver.flush_lockers().await?;
         return Ok(PipelineOutcome {
@@ -607,21 +693,28 @@ async fn run_pipeline_inner(
     }
 
     // 4. install phase (download/extract into the store).
-    let store = Arc::new(store::StoreContext::new(
+    let mut store = store::StoreContext::new(
         client.clone(),
         config.clone(),
         project_root.clone(),
         max_concurrent,
         opts.experimental_concurrently_safe,
-    ));
+    );
+    store.progress = progress.clone();
+    let store = Arc::new(store);
     for graph in &graphs {
+        progress.check()?;
         store::install_phase(&store, graph).await?;
     }
     let installed = store.installed_count().await;
 
     // 5. symlink phase + phantom cleanup + tmp cleanup.
-    for graph in &graphs {
+    progress.report(InstallStage::Linking, 0, Some(graphs.len()))?;
+    progress.change(|c| c.linking_started = true);
+    for (index, graph) in graphs.iter().enumerate() {
         symlink::symlink_phase(&store, graph).await?;
+        progress.change(|c| c.modules_linked += 1);
+        progress.report(InstallStage::Linking, index + 1, Some(graphs.len()))?;
     }
     let keep_names: std::collections::BTreeSet<String> = graphs
         .iter()
@@ -629,6 +722,9 @@ async fn run_pipeline_inner(
         .collect();
     symlink::clean_phantom_links(&project_root, &keep_names)?;
     store::delete_useless_tmp_dir(&project_root)?;
+
+    // Last safe stop before the record, manifests, hooks and lockers.
+    progress.stage(InstallStage::Persisting)?;
 
     // 6. install record (`oh_modules/.ohpm/lock.json5`).
     let settings = lock_record::LockSettings {
@@ -645,7 +741,9 @@ async fn run_pipeline_inner(
         unified,
         &*resolver.unified_module_depended.lock().await,
     );
-    lock_record::write_lock_record(&project_root, &record)?;
+    if lock_record::write_lock_record(&project_root, &record)? {
+        progress.change(|c| c.record_written = true);
+    }
 
     // 7. manifest update (command-dependent). Target mode writes the resolved
     // module manifests into `<target>/resolve-conflict/<module>`
@@ -692,11 +790,12 @@ async fn run_pipeline_inner(
                 }
             }
             std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            progress.change(|c| c.manifests_written += 1);
         }
     }
     match command {
         InstallCommand::Install => {
-            save_cli_input_packages(&graphs, &cli_input_names, prefix, opts)?;
+            save_cli_input_packages(&graphs, &cli_input_names, prefix, opts, progress)?;
         }
         InstallCommand::Update => {
             let targets: Vec<PathBuf> = if opts.all_modules {
@@ -706,13 +805,17 @@ async fn run_pipeline_inner(
             };
             for module_root in &targets {
                 if let Some((_, root)) = roots.iter().find(|(d, _)| d == module_root) {
-                    root::update_pkg_json(module_root, &root.requirements, opts, None)?;
+                    if root::update_pkg_json(module_root, &root.requirements, opts, None)? {
+                        progress.change(|c| c.manifests_written += 1);
+                    }
                 }
             }
         }
         InstallCommand::Uninstall => {
             if let Some((_, root)) = roots.iter().find(|(d, _)| d == prefix) {
-                root::update_pkg_json(prefix, &root.requirements, opts, None)?;
+                if root::update_pkg_json(prefix, &root.requirements, opts, None)? {
+                    progress.change(|c| c.manifests_written += 1);
+                }
             }
         }
     }
@@ -720,10 +823,10 @@ async fn run_pipeline_inner(
     // 7b. lifecycle hooks — postInstall / postUninstall.
     match command {
         InstallCommand::Install | InstallCommand::Update => {
-            hooks::run_hooks(&root_refs, hooks::HookEvent::PostInstall)?;
+            hooks::run_observed(&root_refs, progress, hooks::HookEvent::PostInstall)?;
         }
         InstallCommand::Uninstall => {
-            hooks::run_hooks(&root_refs, hooks::HookEvent::PostUninstall)?;
+            hooks::run_observed(&root_refs, progress, hooks::HookEvent::PostUninstall)?;
         }
     }
 

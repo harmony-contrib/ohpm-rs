@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use tokio::sync::{Mutex, Notify, Semaphore};
 
+use super::{InstallStage, Progress};
 use crate::archive;
 use crate::config::{default::types, Config};
 use crate::constants::{MAX_PACK_SIZE_B, MY_MODULES, NODE_MODULES, SIGN_FOLDER_NAME, TMP_DIR_NAME};
@@ -79,6 +80,7 @@ impl<T: Clone> InFlightCell<T> {
 /// Shared install state (mirrors `DepNodeInstaller`'s caches + the
 /// `fetchPackageCacheMap` + `InstallationPromiseCache`).
 pub struct StoreContext {
+    pub(super) progress: Progress,
     pub client: RegistryClient,
     pub config: Config,
     pub project_root: PathBuf,
@@ -101,6 +103,7 @@ impl StoreContext {
         concurrent_safe: bool,
     ) -> Self {
         StoreContext {
+            progress: Progress::default(),
             client,
             config,
             project_root,
@@ -211,10 +214,12 @@ pub async fn get_pkg_cache_path(ctx: &StoreContext, node: &Node) -> Result<PathB
             ("sha1".to_string(), shasum)
         }
     };
+    ctx.progress.stage(InstallStage::Fetching)?;
     let path = cache_file_path(&ctx.cache_dir(), &algo, &digest);
     if path.exists() {
         // Cache hit: re-hash and compare before reuse.
         let bytes = std::fs::read(&path)?;
+        ctx.progress.stage(InstallStage::Verifying)?;
         if hex_digest(&algo, &bytes) == digest {
             log::debug!(
                 "found package {}@{} from cache file {}",
@@ -224,9 +229,7 @@ pub async fn get_pkg_cache_path(ctx: &StoreContext, node: &Node) -> Result<PathB
             );
             return Ok(path);
         }
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        ctx.progress.stage(InstallStage::Fetching)?;
     }
     let url = node.data.resolved.clone();
     let token = read_token_for_url(&ctx.config, &url);
@@ -239,7 +242,7 @@ pub async fn get_pkg_cache_path(ctx: &StoreContext, node: &Node) -> Result<PathB
             .entry(url.clone())
             .or_default()
             .clone();
-        cell.run(async {
+        let download = cell.run(async {
             let response = get_with_redirect(&ctx.client, &ctx.config, &url, &token, timeout).await?;
             if !response.status().is_success() {
                 return Err(OhpmError::response_status(
@@ -248,12 +251,15 @@ pub async fn get_pkg_cache_path(ctx: &StoreContext, node: &Node) -> Result<PathB
                 ));
             }
             Ok(Arc::new(response.bytes().await.map_err(OhpmError::from)?.to_vec()))
-        })
-        .await?
+        });
+        ctx.progress.interruptible(download).await?
     };
+    ctx.progress.stage(InstallStage::Verifying)?;
     if hex_digest(&algo, &bytes) != digest {
         return Err(OhpmError::cache_invalid_package(&node.data.name, &node.data.pinned_spec));
     }
+    ctx.progress.check()?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
     let tmp = path.parent().unwrap().join(format!(
         "{}+{}@{}",
         node.data.name.replace('/', "+"),
@@ -261,7 +267,9 @@ pub async fn get_pkg_cache_path(ctx: &StoreContext, node: &Node) -> Result<PathB
         std::process::id()
     ));
     std::fs::write(&tmp, &bytes[..])?;
-    rename_if_not_exist(&tmp, &path)?;
+    if place_if_absent(&tmp, &path)? {
+        ctx.progress.change(|c| c.cache_entries_saved += 1);
+    }
     Ok(path)
 }
 
@@ -284,15 +292,15 @@ pub async fn get_hsp_cache_path(ctx: &StoreContext, node: &Node) -> Result<Optio
             ("sha1".to_string(), shasum)
         }
     };
+    ctx.progress.stage(InstallStage::Fetching)?;
     let path = cache_file_path(&ctx.cache_dir(), &algo, &digest);
     if path.exists() {
         let bytes = std::fs::read(&path)?;
+        ctx.progress.stage(InstallStage::Verifying)?;
         if hex_digest(&algo, &bytes) == digest {
             return Ok(Some(path));
         }
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        ctx.progress.stage(InstallStage::Fetching)?;
     }
     let token = read_token_for_url(&ctx.config, &resolved_hsp);
     let timeout = ctx.config.get_number(types::FETCH_TIMEOUT) as u64;
@@ -304,7 +312,7 @@ pub async fn get_hsp_cache_path(ctx: &StoreContext, node: &Node) -> Result<Optio
             .entry(resolved_hsp.clone())
             .or_default()
             .clone();
-        cell.run(async {
+        let download = cell.run(async {
             let response =
                 get_with_redirect(&ctx.client, &ctx.config, &resolved_hsp, &token, timeout).await?;
             if !response.status().is_success() {
@@ -314,12 +322,15 @@ pub async fn get_hsp_cache_path(ctx: &StoreContext, node: &Node) -> Result<Optio
                 ));
             }
             Ok(Arc::new(response.bytes().await.map_err(OhpmError::from)?.to_vec()))
-        })
-        .await?
+        });
+        ctx.progress.interruptible(download).await?
     };
+    ctx.progress.stage(InstallStage::Verifying)?;
     if hex_digest(&algo, &bytes) != digest {
         return Err(OhpmError::cache_invalid_package(&node.data.name, &node.data.pinned_spec));
     }
+    ctx.progress.check()?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
     let tmp = path.parent().unwrap().join(format!(
         "{}+{}@{}",
         node.data.name.replace('/', "+"),
@@ -327,7 +338,9 @@ pub async fn get_hsp_cache_path(ctx: &StoreContext, node: &Node) -> Result<Optio
         std::process::id()
     ));
     std::fs::write(&tmp, &bytes[..])?;
-    rename_if_not_exist(&tmp, &path)?;
+    if place_if_absent(&tmp, &path)? {
+        ctx.progress.change(|c| c.cache_entries_saved += 1);
+    }
     Ok(Some(path))
 }
 
@@ -368,11 +381,17 @@ fn read_token_for_url(config: &Config, url: &str) -> String {
 
 /// `renameIfNotExist` — atomic rename only when the target is absent.
 pub fn rename_if_not_exist(from: &Path, to: &Path) -> Result<()> {
+    place_if_absent(from, to).map(|_| ())
+}
+
+fn place_if_absent(from: &Path, to: &Path) -> Result<bool> {
     if to.exists() {
         let _ = std::fs::remove_file(from);
-        return Ok(());
+        return Ok(false);
     }
-    std::fs::rename(from, to).map_err(|e| OhpmError::fs_rename_file_error(from, to).with_detail(&e.to_string()))
+    std::fs::rename(from, to)
+        .map_err(|e| OhpmError::fs_rename_file_error(from, to).with_detail(&e.to_string()))?;
+    Ok(true)
 }
 
 /// `handleInstallException` — extraction/placement failures surface as
@@ -399,6 +418,8 @@ fn handle_install_exception(node: &Node, e: &OhpmError) -> OhpmError {
 /// project's store dir is hard-linked (copy fallback) from it instead.
 async fn install_registry_node(ctx: &StoreContext, node: &Node) -> Result<()> {
     let cache = get_pkg_cache_path(ctx, node).await?;
+    ctx.progress.check()?;
+    ctx.progress.change(|c| c.store_started = true);
     let store_dir = node.data.resolve_pkg_store_dir(&ctx.project_root);
     if ctx.config.get_bool(types::CACHE_HARDLINK) {
         let extracted = materialize_extracted(ctx, node, &cache).await?;
@@ -508,10 +529,14 @@ async fn install_hsp_file(ctx: &StoreContext, node: &Node) -> Result<()> {
 /// `installLocalArtifact` — extract a local .har/.tgz into the store; a
 /// bundle-app HSP tgz also places its embedded `.hsp` file.
 async fn install_local_artifact_node(ctx: &StoreContext, node: &Node) -> Result<()> {
+    ctx.progress.stage(InstallStage::Fetching)?;
     let path = PathBuf::from(&node.data.pinned_spec);
     let bytes = std::fs::read(&path).map_err(|_| {
         OhpmError::fetcher_local_artifact_fetch_local_package_failed(&path)
     })?;
+    // Extraction checks archive size, paths and manifest.
+    ctx.progress.stage(InstallStage::Verifying)?;
+    ctx.progress.change(|c| c.store_started = true);
     let store_dir = node.data.resolve_pkg_store_dir(&ctx.project_root);
     let sem = Arc::new(Semaphore::new(ctx.max_concurrent));
     let result = extract_to_store(
@@ -614,6 +639,8 @@ async fn install_git_node(ctx: &StoreContext, node: &Node) -> Result<()> {
     if store_dir.join(crate::constants::MY_PACKAGE_JSON).is_file() {
         return Ok(());
     }
+    ctx.progress.stage(InstallStage::Fetching)?;
+    ctx.progress.change(|c| c.store_started = true);
     // Store missing — re-materialize the pinned commit via the clone path.
     let url = node.data.resolved.split('#').next().unwrap_or(&node.data.resolved).to_string();
     let commit = node.data.pinned_spec.clone();
@@ -641,6 +668,8 @@ async fn install_source_code_node(ctx: &StoreContext, node: &Node) -> Result<()>
     if node.data.is_link {
         return Ok(());
     }
+    ctx.progress.check()?;
+    ctx.progress.change(|c| c.store_started = true);
     let src = PathBuf::from(&node.data.pinned_spec);
     let store_dir = node.data.resolve_pkg_store_dir(&ctx.project_root);
     let _ = std::fs::remove_dir_all(&store_dir);
@@ -689,6 +718,7 @@ async fn install_dependency(ctx: &StoreContext, node: &Node) -> Result<()> {
         .clone();
     let result = cell
         .run(async {
+            ctx.progress.check()?;
             log::debug!("start to install depNode: {}", node.node_key());
             match node.data.ohpa_type {
                 crate::install::spec::OhpaType::SourceCode => {
@@ -706,6 +736,7 @@ async fn install_dependency(ctx: &StoreContext, node: &Node) -> Result<()> {
     ctx.install_promises.lock().await.remove(&store_dir);
     if result.is_ok() && node.data.registry_type != "workspace" {
         ctx.installed.fetch_add(1, Ordering::SeqCst);
+        ctx.progress.change(|c| c.packages_installed += 1);
         log::info!(
             "place package done: {}@{} to {}",
             node.data.name,
@@ -723,32 +754,44 @@ pub async fn install_phase(ctx: &Arc<StoreContext>, graph: &DependencyGraph) -> 
         if root.data.is_shared && module_root != &ctx.project_root {
             let dir = module_root.join(MY_MODULES).join(".ohpm");
             if dir.exists() {
+                ctx.progress.check()?;
+                ctx.progress.change(|c| c.store_started = true);
                 std::fs::remove_dir_all(&dir).map_err(OhpmError::from)?;
             }
         }
     }
     let nodes = graph.flat_graph();
-    let sem = Arc::new(Semaphore::new(ctx.max_concurrent));
+    // Bound the number of scheduled jobs, including those waiting to start.
+    // Drain in-flight placements before releasing the project lock, even on error.
     let mut tasks = tokio::task::JoinSet::new();
+    let mut result = Ok(());
     for node in nodes {
-        // `isVisited` — the save root already installed this run.
+        if tasks.len() >= ctx.max_concurrent {
+            result = join_placement(&mut tasks).await;
+        }
+        if result.is_err() || ctx.progress.check().is_err() {
+            break;
+        }
         let save_root = node.data.resolve_save_root(&ctx.project_root);
-        let visited = ctx.visited_save_roots.lock().await.contains(&save_root);
-        if node.data.is_root || visited {
+        if node.data.is_root || !ctx.visited_save_roots.lock().await.insert(save_root) {
             continue;
         }
-        ctx.visited_save_roots.lock().await.insert(save_root);
         let ctx = ctx.clone();
-        let sem = sem.clone();
-        tasks.spawn(async move {
-            let _permit = sem.acquire().await.map_err(|_| OhpmError::install_pkg_to_local_failed())?;
-            install_dependency(&ctx, &node).await
-        });
+        tasks.spawn(async move { install_dependency(&ctx, &node).await });
     }
-    while let Some(res) = tasks.join_next().await {
-        res.map_err(|e| OhpmError::install_pkg_to_local_failed().with_detail(&e.to_string()))??;
+    while !tasks.is_empty() {
+        result = result.and(join_placement(&mut tasks).await);
     }
-    Ok(())
+    result?;
+    ctx.progress.check()
+}
+
+async fn join_placement(tasks: &mut tokio::task::JoinSet<Result<()>>) -> Result<()> {
+    match tasks.join_next().await {
+        Some(Ok(result)) => result,
+        Some(Err(e)) => Err(OhpmError::install_pkg_to_local_failed().with_detail(&e.to_string())),
+        None => Ok(()),
+    }
 }
 
 /// `deleteEmptyOhModulesDir` — remove an empty oh_modules dir.
