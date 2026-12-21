@@ -57,23 +57,23 @@ pub fn build_client(config: &Config) -> crate::Result<reqwest::Client> {
         &env_or("no_proxy"),
     ]);
 
-    let no_proxy_str = no_proxy.as_deref().unwrap_or_default();
-    let no_proxy_guard = reqwest::NoProxy::from_string(no_proxy_str);
-
-    let apply_proxy = |builder: reqwest::ClientBuilder,
-                       url: &str,
-                       no_proxy: Option<reqwest::NoProxy>|
-     -> reqwest::ClientBuilder {
-        match reqwest::Proxy::all(url) {
-            Ok(proxy) => builder.proxy(proxy.no_proxy(no_proxy)),
-            Err(_) => builder,
-        }
+    let bypass = no_proxy.as_deref().and_then(reqwest::NoProxy::from_string);
+    let with_bypass = |proxy: reqwest::Result<reqwest::Proxy>| -> crate::Result<_> {
+        let proxy = proxy
+            .map_err(|_| crate::OhpmError::new("ClientBuildError", "Invalid proxy URL"))?;
+        Ok(proxy.no_proxy(bypass.clone()))
     };
-
-    if let Some(p) = https_proxy {
-        builder = apply_proxy(builder, &p, no_proxy_guard);
-    } else if let Some(p) = http_proxy {
-        builder = apply_proxy(builder, &p, no_proxy_guard);
+    match (http_proxy, https_proxy) {
+        (Some(http), Some(https)) => {
+            builder = builder
+                .proxy(with_bypass(reqwest::Proxy::http(http))?)
+                .proxy(with_bypass(reqwest::Proxy::https(https))?);
+        }
+        // A single configured proxy historically covers both protocols.
+        (Some(url), None) | (None, Some(url)) => {
+            builder = builder.proxy(with_bypass(reqwest::Proxy::all(url))?);
+        }
+        (None, None) => {}
     }
 
     let client = builder
