@@ -3,6 +3,9 @@
 pub mod auth;
 pub mod login;
 pub mod proxy;
+mod search;
+
+pub use search::{RegistrySearch, SearchPackage, SearchPage};
 
 use crate::config::Config;
 use crate::constants;
