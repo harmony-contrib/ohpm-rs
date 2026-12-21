@@ -18,6 +18,7 @@ pub enum Command {
     Unpublish(UnpublishArgs),
     Info(InfoArgs),
     List(ListArgs),
+    Audit(AuditArgs),
     Ping(PingArgs),
     Root,
     Version(VersionArgs),
@@ -122,6 +123,12 @@ pub struct InfoArgs {
     pub field: Option<String>,
     pub registry: Option<String>,
     pub timeout: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditArgs {
+    pub advisories: Option<PathBuf>,
+    pub prefix: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -522,6 +529,18 @@ fn info_parser() -> impl Parser<InfoArgs> {
         pkg,
         field
     })
+}
+
+fn audit_parser() -> impl Parser<AuditArgs> {
+    let advisories = long("advisories")
+        .help("Local version 1 JSON advisory file.")
+        .argument::<PathBuf>("file")
+        .optional();
+    let prefix = long("prefix")
+        .help("Directory containing the manifest and lockfile.")
+        .argument::<PathBuf>("directory")
+        .optional();
+    construct!(AuditArgs { advisories, prefix })
 }
 
 fn list_parser() -> impl Parser<ListArgs> {
@@ -1040,6 +1059,11 @@ pub fn cli() -> bpaf::OptionParser<Command> {
         .command("info")
         .help("Display information about a package.")
         .map(Command::Info);
+    let audit = audit_parser()
+        .to_options()
+        .command("audit")
+        .help("Check locked dependencies against local advisories and print JSON.")
+        .map(Command::Audit);
     let list = list_parser()
         .to_options()
         .command("list")
@@ -1133,6 +1157,7 @@ pub fn cli() -> bpaf::OptionParser<Command> {
         unpublish,
         info,
         list,
+        audit,
         ping,
         root,
         version,

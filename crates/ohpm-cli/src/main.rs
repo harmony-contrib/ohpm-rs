@@ -38,6 +38,7 @@ async fn run(command: Command) -> Result<()> {
         Command::Login(args) => commands::login::run(&args).await,
         Command::Unpublish(args) => commands::unpublish::run(&args).await,
         Command::Info(args) => commands::info::run(&args).await,
+        Command::Audit(args) => commands::audit::run(args),
         Command::List(args) => commands::list::run(&args).await,
         Command::Ping(args) => commands::ping::run(&args).await,
         Command::Root => commands::root::run().await,

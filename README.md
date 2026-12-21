@@ -49,6 +49,7 @@ Commands:
   unpublish   Unpublish a package from the registry
   info        Display information about a package
   list        Display the dependency graph (basic)
+  audit       Check locked dependencies against a local advisory file
   ping        Test network connectivity to the registry
   root        Print the effective oh_modules folder
   run         Run a script defined in oh-package.json5
@@ -136,6 +137,45 @@ package (`my-lib` → `my_lib`) and is wired into the root `build-profile.json5`
 The `project` type creates the `entry` module. All templates use the stage
 model and ArkTS, with generated placeholder icons, so `ohpm-rs install` and a
 DevEco/hvigor build can run directly in the new directory.
+
+## Auditing locked dependencies
+
+`ohpm-rs audit --advisories ./advisories.json --prefix ./entry` prints a
+JSON report. Omit `--prefix` to use the nearest package. For a unified
+lockfile, supply the project root. The command reads the v3 lock and
+manifests without fetching packages, running hooks or changing the store.
+
+Supply a local version 1 JSON file from a source you trust. Each entry
+pairs a package name with a Node semver range and an advisory ID. Use a
+single range with `||` for multiple intervals of the same advisory.
+
+```json
+{
+  "version": 1,
+  "advisories": [
+    {"id": "EXAMPLE-1", "package": "@example/lib", "range": ">=1.0.0 <1.2.3"}
+  ]
+}
+```
+
+`source` identifies the supplied file. Each finding gives the package,
+locked version, advisory ID, module and a shortest path of lockfile keys
+from each affected direct dependency. Coverage depends on the contents
+and freshness of the supplied file. There is no default online feed.
+
+| JSON status | Meaning |
+| --- | --- |
+| `not_configured` | No advisory path supplied |
+| `unavailable` | File unreadable, malformed or unsupported |
+| `no_data` | Empty file or empty advisory list |
+| `invalid_graph` | Manifest or lock missing, inconsistent or unsupported |
+| `no_match` | No advisory in this feed matched the locked versions |
+| `findings` | One or more matches |
+
+Only `no_match` exits successfully. Incomplete reports include a `detail`
+message. Rust callers can use
+`ohpm_core::audit::AuditReport::read(prefix, Some(advisory_path))`
+and match the typed `status` without invoking the CLI.
 
 ## Running scripts
 

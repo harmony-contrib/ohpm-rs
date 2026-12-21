@@ -1,5 +1,6 @@
 //! Command handlers: thin wrappers over `ohpm-core`.
 
+pub mod audit;
 pub mod cache;
 pub mod clean;
 pub mod config;
