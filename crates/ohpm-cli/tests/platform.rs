@@ -355,3 +355,19 @@ fn pack_prepublish_local_har_install_and_unified_version() {
         assert_eq!(manifest["version"], "1.0.0-beta.4");
     }
 }
+
+#[test]
+fn frozen_install_preflights_every_selected_member() {
+    let fixture = WorkspaceFixture::new();
+    fixture.succeed(&fixture.app, &["install", "--lockfile-only"]);
+    let path = fixture.app.join("oh-package-lock.json5");
+    let before = fs::read(&path).unwrap();
+    for flag in ["--lockfile-only", "--workspace", "other"] {
+        let output = fixture.run(&fixture.app, &["install", "--frozen-lockfile", flag]);
+        assert!(!output.status.success(), "{flag}");
+        assert!(!fixture.app.join("oh_modules").exists());
+    }
+    fixture.succeed(&fixture.app, &["install", "--frozen-lockfile"]);
+    assert!(fixture.app.join("oh_modules/@fixture/library").exists());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}

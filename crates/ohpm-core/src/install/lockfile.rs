@@ -36,7 +36,7 @@ pub const LOCKFILE_ATTENTION: &str =
 pub const LOCKFILE_VERSION: u64 = 3;
 
 /// A `packages` entry (mirrors `getLockPkgFromNodeData.js` key order).
-#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LockPkg {
     #[serde(default)]
@@ -505,11 +505,18 @@ impl Locker {
     /// when the file existed or packages are non-empty). Empty dependency
     /// maps are dropped at serialization time.
     pub fn flush(&mut self) -> Result<()> {
+        self.prune();
+        if !self.was_present && self.lockfile.packages.is_empty() {
+            return Ok(());
+        }
+        write_lockfile(&self.module_root.join(&self.lock_name), &self.lockfile)
+    }
+
+    pub(super) fn prune(&mut self) {
         let Locker {
             lockfile,
             visited_spec_keys,
             visited_pkg_keys,
-            lock_name,
             ..
         } = self;
         // Specifiers: drop unvisited; collect the surviving values as the
@@ -525,11 +532,49 @@ impl Locker {
         lockfile
             .packages
             .retain(|key, _| visited_pkg_keys.contains(key));
-        let path = self.module_root.join(lock_name);
-        if !self.was_present && lockfile.packages.is_empty() {
-            return Ok(());
+    }
+
+    pub(super) fn frozen(root: &Path, name: &str, unified: bool) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Snapshot {
+            lockfile_version: u64,
+            meta: Option<serde_json::Value>,
+            specifiers: BTreeMap<String, String>,
+            packages: BTreeMap<String, LockPkg>,
         }
-        write_lockfile(&path, lockfile)
+
+        let path = root.join(name);
+        let invalid = |reason: &str| {
+            OhpmError::new(
+                "FrozenLockfileError",
+                format!("{}: {reason}", path.display()),
+            )
+        };
+        let text = std::fs::read_to_string(&path).map_err(|e| invalid(&e.to_string()))?;
+        let snapshot: Snapshot = json5::from_str(&text).map_err(|e| invalid(&e.to_string()))?;
+        let mode = snapshot
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("enableUnifiedLockfile"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if snapshot.lockfile_version != LOCKFILE_VERSION || mode != unified {
+            return Err(invalid("wrong lockfile version or unified lockfile mode"));
+        }
+        Ok(Self {
+            module_root: root.to_owned(),
+            lock_name: name.to_owned(),
+            was_present: true,
+            lockfile: Lockfile {
+                specifiers: snapshot.specifiers,
+                packages: snapshot.packages,
+                meta_enable_unified_lockfile: Some(unified),
+                ..Default::default()
+            },
+            visited_spec_keys: HashSet::new(),
+            visited_pkg_keys: HashSet::new(),
+        })
     }
 }
 

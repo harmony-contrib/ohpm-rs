@@ -349,6 +349,12 @@ async fn git_lock_restores_missing_store_at_pinned_commit_and_subdirectory() {
         run_install(&cfg, &prefix, &[], &InstallOptions::default())
             .await
             .unwrap();
+        std::fs::remove_dir_all(prefix.join("oh_modules")).unwrap();
+        let frozen = InstallOptions {
+            frozen_lockfile: true,
+            ..Default::default()
+        };
+        run_install(&cfg, &prefix, &[], &frozen).await.unwrap();
         let installed = prefix.join("oh_modules/gitfoo");
         assert_eq!(
             std::fs::read_to_string(installed.join("index.ets")).unwrap(),

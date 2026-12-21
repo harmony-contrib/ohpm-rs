@@ -51,6 +51,7 @@ impl<'a> InstallRunner<'a> {
             link: !args.no_link,
             all: args.all,
             lockfile_only: args.lockfile_only,
+            frozen_lockfile: args.frozen_lockfile,
             parameter_file: args.parameter_file.as_deref().map(PathBuf::from),
             target_path: args.target_path.as_deref().map(PathBuf::from),
             registry: args.registry.clone(),
@@ -103,6 +104,18 @@ impl<'a> InstallRunner<'a> {
 
     async fn run(self) -> Result<()> {
         let start = std::time::Instant::now();
+        // Check every selected member before materializing the first one.
+        if self.options.frozen_lockfile && self.prefixes.len() > 1 {
+            for prefix in &self.prefixes {
+                ohpm_core::install::check_frozen_lockfile(
+                    &self.client,
+                    &self.config,
+                    prefix,
+                    &self.options,
+                )
+                .await?;
+            }
+        }
         for prefix in &self.prefixes {
             let options = InstallOptions {
                 prefix: Some(prefix.clone()),

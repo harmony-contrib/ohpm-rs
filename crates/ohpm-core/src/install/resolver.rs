@@ -67,6 +67,8 @@ pub struct Resolver {
     /// `_unifiedModuleDependedNumMap` — dedupe key -> depended count.
     pub unified_module_depended: Mutex<HashMap<String, usize>>,
     lockers: Mutex<HashMap<PathBuf, Locker>>,
+    frozen: Option<BTreeMap<PathBuf, crate::install::lockfile::Lockfile>>,
+    pending_git: Mutex<Vec<(PathBuf, String, Spec)>>,
     de_dupe_cache: Mutex<HashMap<String, Arc<NodeData>>>,
     in_flight: Mutex<HashMap<String, Arc<InFlight>>>,
 }
@@ -161,9 +163,57 @@ impl Resolver {
             module_roots,
             unified_module_depended: Mutex::new(HashMap::new()),
             lockers: Mutex::new(HashMap::new()),
+            frozen: None,
+            pending_git: Mutex::new(Vec::new()),
             de_dupe_cache: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Read the exact lock set once. Never merge per-module files in frozen mode.
+    pub(super) fn freeze(&mut self, roots: &[PathBuf]) -> Result<()> {
+        let mut snapshots = BTreeMap::new();
+        for root in roots {
+            let root = self.lock_root(root).to_owned();
+            if snapshots.contains_key(&root) {
+                continue;
+            }
+            let locker = Locker::frozen(&root, &self.lock_name, self.unified)?;
+            snapshots.insert(root.clone(), locker.lockfile.clone());
+            self.lockers.get_mut().insert(root, locker);
+        }
+        self.frozen = Some(snapshots);
+        Ok(())
+    }
+
+    /// Compare what a normal install would persist, including removals and
+    /// conflict resolution, while ignoring source formatting and comments.
+    pub(super) async fn verify_frozen(&self) -> Result<()> {
+        let mut lockers = self.lockers.lock().await;
+        for (path, original) in self.frozen.as_ref().expect("frozen resolution") {
+            let locker = lockers.get_mut(path).expect("preloaded locker");
+            locker.prune();
+            if original.specifiers != locker.lockfile.specifiers
+                || original.packages != locker.lockfile.packages
+            {
+                return Err(OhpmError::new(
+                    "FrozenLockfileError",
+                    format!(
+                        "{} would change during install",
+                        path.join(&self.lock_name).display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn materialize_frozen_git(&self) -> Result<()> {
+        let pending = std::mem::take(&mut *self.pending_git.lock().await);
+        for (root, name, spec) in pending {
+            self.fetch_git_dep(&root, &name, &spec).await?;
+        }
+        Ok(())
     }
 
     /// `collectDepVersions` / `collectFetchSpecs` / `updateMaxSatisfyingVersion`
@@ -391,6 +441,45 @@ impl Resolver {
         is_shared: bool,
     ) -> Result<Arc<NodeData>> {
         let parsed = parse_dependency(&format!("{name}@{spec}"), where_dir)?;
+        if let Some(frozen) = &self.frozen {
+            let root = self.lock_root(root_dir);
+            let lock = &frozen[root];
+            let spec = self
+                .overrides
+                .as_ref()
+                .and_then(|o| o.resolve_spec_with_overrides(name))
+                .unwrap_or(&parsed.fetch_spec);
+            let key = format!("{name}@{}", relative_spec(root, spec));
+            let invalid = || {
+                OhpmError::new(
+                    "FrozenLockfileError",
+                    format!(
+                        "{} has no complete entry for {key}",
+                        root.join(&self.lock_name).display()
+                    ),
+                )
+            };
+            let pin = lock.specifiers.get(&key).ok_or_else(invalid)?;
+            let package = lock.packages.get(pin).ok_or_else(invalid)?;
+            let registry = matches!(
+                parsed.ohpa_type,
+                OhpaType::Range | OhpaType::Version | OhpaType::Tag | OhpaType::Alias
+            );
+            if package.name.is_empty()
+                || package.version.is_empty()
+                || (registry
+                    && (package.resolved.is_empty()
+                        || package.integrity.as_deref().is_none_or(str::is_empty)
+                        || pin
+                            != &format!(
+                                "{}@{}",
+                                parsed.alias_target.as_deref().unwrap_or(name),
+                                package.version
+                            )))
+            {
+                return Err(invalid());
+            }
+        }
         let key = format!("{}@{}", parsed.name, parsed.fetch_spec);
         let root_dir = root_dir.to_path_buf();
         let name = name.to_string();
@@ -668,9 +757,14 @@ impl Resolver {
         {
             parsed = parse_dependency(&format!("{name}@{override_spec}"), where_dir)?;
         }
+        let lock_key = if self.frozen.is_some() && parsed.fetch_spec != original.fetch_spec {
+            std::borrow::Cow::Owned(parsed.fetch_spec.clone())
+        } else {
+            std::borrow::Cow::Borrowed(original.fetch_spec.as_str())
+        };
         let lock_value = self
             .with_locker(root_dir, |locker| {
-                locker.get_lock_spec(name, &relative_spec(self.lock_root(root_dir), &original.fetch_spec))
+                locker.get_lock_spec(name, &relative_spec(self.lock_root(root_dir), &lock_key))
             })
             .await;
         if let Some(value) = &lock_value {
@@ -685,7 +779,7 @@ impl Resolver {
                 parsed = parse_dependency(value, where_dir)?;
             }
             if let Some(mut pack) = self
-                .try_lockfile_packument(root_dir, name, &original.fetch_spec, original, &parsed)
+                .try_lockfile_packument(root_dir, name, &lock_key, original, &parsed)
                 .await?
             {
                 // `checkAndReassignResolvedField` — re-fetch when the locked
@@ -700,6 +794,12 @@ impl Resolver {
                     .values()
                     .next()
                     .is_some_and(|v| v.resolved.is_empty() || v.integrity.is_none());
+                if needs_reassign && self.frozen.is_some() {
+                    return Err(OhpmError::new(
+                        "FrozenLockfileError",
+                        format!("Incomplete lock for {name}"),
+                    ));
+                }
                 if needs_reassign {
                     self.with_locker(root_dir, |locker| {
                         locker.delete_specifier(&format!(
@@ -726,6 +826,17 @@ impl Resolver {
                     .build_dep_node_data(name, original, &parsed, &pack, is_link, is_shared)
                     .await;
             }
+        }
+        if self.frozen.is_some()
+            && !matches!(
+                original.ohpa_type,
+                OhpaType::File | OhpaType::SourceCode | OhpaType::Workspace
+            )
+        {
+            return Err(OhpmError::new(
+                "FrozenLockfileError",
+                format!("Missing pin for {name}"),
+            ));
         }
         let packument = self
             .fetch_with_implementor(root_dir, name, where_dir, &parsed)
@@ -949,7 +1060,7 @@ impl Resolver {
                 }))
             }
             OhpaType::Git => {
-                let Some((value, _lock_pkg)) = self
+                let Some((value, lock_pkg)) = self
                     .with_locker(root_dir, |locker| {
                         locker.get_lock_pkg(name, &relative_spec(self.lock_root(root_dir), fetch_spec))
                     })
@@ -959,6 +1070,25 @@ impl Resolver {
                 };
                 let (_, commit) = crate::install::lockfile::parse_spec_key(&value)
                     .map_err(|_| OhpmError::locker_invalid_specifier(&value))?;
+                if self.frozen.is_some() {
+                    // A git checkout writes to oh_modules. Build the graph
+                    // from its locked metadata until every module passes.
+                    self.pending_git.lock().await.push((
+                        root_dir.to_owned(),
+                        name.into(),
+                        original.clone(),
+                    ));
+                    return Ok(Some(Packument {
+                        name: name.into(),
+                        actual_name: lock_pkg.name.clone(),
+                        versions: BTreeMap::from([(commit, VersionMeta::from_lock_pkg(&lock_pkg))]),
+                        registry_type: "git".into(),
+                        is_from_lock_file: true,
+                        package_type: lock_pkg.package_type,
+                        package_type_header: None,
+                        dist_tags: BTreeMap::new(),
+                    }));
+                }
                 // The store dir holds the materialized checkout; read the
                 // manifest from it (no network on re-install).
                 let store_root = self
