@@ -279,11 +279,18 @@ fn valid_range(key: &str, value: u64, min: u64, max: u64) -> Option<String> {
 /// resolved specs. Shared by the normal install path and `--lockfile-only`
 /// (pnpm's `add --lockfile-only` also writes the manifest).
 fn save_cli_input_packages(
-    graph: &graph::DependencyGraph,
+    graphs: &[graph::DependencyGraph],
     cli_input_names: &[String],
     prefix: &Path,
     opts: &InstallOptions,
 ) -> Result<()> {
+    if cli_input_names.is_empty() {
+        return Ok(());
+    }
+    let graph = graphs
+        .iter()
+        .find(|g| g.roots.iter().any(|(dir, _)| dir == prefix))
+        .ok_or_else(|| OhpmError::file_not_exist(&prefix.join(crate::constants::MY_PACKAGE_JSON)))?;
     if let Some(updated) =
         root::update_command_line_input_dependencies(graph, cli_input_names, prefix)?
     {
@@ -523,7 +530,7 @@ async fn run_pipeline(
     // in the manifest is rewritten.
     if opts.lockfile_only {
         if command == InstallCommand::Install {
-            save_cli_input_packages(&graphs[0], &cli_input_names, prefix, opts)?;
+            save_cli_input_packages(&graphs, &cli_input_names, prefix, opts)?;
         }
         resolver.flush_lockers().await?;
         return Ok(PipelineOutcome {
@@ -619,7 +626,7 @@ async fn run_pipeline(
     }
     match command {
         InstallCommand::Install => {
-            save_cli_input_packages(&graphs[0], &cli_input_names, prefix, opts)?;
+            save_cli_input_packages(&graphs, &cli_input_names, prefix, opts)?;
         }
         InstallCommand::Update => {
             let targets: Vec<PathBuf> = if opts.all_modules {

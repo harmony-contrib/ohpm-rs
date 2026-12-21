@@ -300,28 +300,27 @@ pub fn update_command_line_input_dependencies(
     let Some((_, root)) = graph.roots.iter().find(|(d, _)| d == root_dir) else {
         return Ok(None);
     };
-    let root = root.clone();
-    let names: Vec<String> = root.requirements.keys().cloned().collect();
-    let mut updated: BTreeMap<String, Requirement> = BTreeMap::new();
-    for name in names {
-        let req = root.requirements.get(&name).cloned().unwrap();
-        let node = graph.pick_node(&name, &req.spec, &root)?;
-        let mut spec = node.data.save_spec.clone();
-        if node.data.registry_type == "local" {
-            spec = format!(
+    let mut updated = BTreeMap::new();
+    for name in cli_input_names {
+        let Some(req) = root.requirements.get(name) else {
+            continue;
+        };
+        let node = graph.pick_node(name, &req.spec, root)?;
+        let spec = if node.data.registry_type == "local" {
+            format!(
                 "file:{}",
                 relative_slash(root_dir, Path::new(&node.data.fetch_spec))
-            );
-        }
-        if cli_input_names.contains(&name) {
-            updated.insert(
-                name,
-                Requirement {
-                    spec,
-                    dep_type: req.dep_type,
-                },
-            );
-        }
+            )
+        } else {
+            node.data.save_spec.clone()
+        };
+        updated.insert(
+            name.clone(),
+            Requirement {
+                spec,
+                dep_type: req.dep_type,
+            },
+        );
     }
     Ok(Some(updated))
 }
@@ -373,16 +372,27 @@ pub fn update_pkg_json(
         return Ok(false);
     }
     let mut manifest: serde_json::Value = json5::from_str(&text)?;
-    let filter = |t: DepType| -> BTreeMap<String, String> {
-        requirements
-            .iter()
-            .filter(|(_, r)| r.dep_type == t)
-            .map(|(n, r)| (n.clone(), r.spec.clone()))
-            .collect()
+    let filter = |key: &str, t: DepType| -> Result<BTreeMap<String, String>> {
+        // Explicit installs supply a patch. Keep untouched declarations as
+        // written, before module expansion and workspace type propagation.
+        let mut group = BTreeMap::new();
+        if let (Some(names), Some(original)) = (cli_input_names, manifest.get(key)) {
+            group = serde_json::from_value(original.clone())?;
+            for name in names {
+                group.remove(name);
+            }
+        }
+        group.extend(
+            requirements
+                .iter()
+                .filter(|(_, r)| r.dep_type == t)
+                .map(|(n, r)| (n.clone(), r.spec.clone())),
+        );
+        Ok(group)
     };
-    let deps = filter(DepType::Prod);
-    let dev_deps = filter(DepType::Dev);
-    let dynamic_deps = filter(DepType::Dynamic);
+    let deps = filter("dependencies", DepType::Prod)?;
+    let dev_deps = filter("devDependencies", DepType::Dev)?;
+    let dynamic_deps = filter("dynamicDependencies", DepType::Dynamic)?;
     let unchanged = |current: Option<&serde_json::Value>, next: &BTreeMap<String, String>| {
         match current {
             None => next.is_empty(),
