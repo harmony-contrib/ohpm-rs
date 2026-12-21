@@ -18,6 +18,7 @@ tokio.workspace = true
 node-semver.workspace = true
 gix.workspace = true
 filetime.workspace = true
+tempfile.workspace = true
 reqwest.workspace = true
 tar.workspace = true
 flate2.workspace = true
@@ -47,7 +48,6 @@ dunce.workspace = true
 [dev-dependencies]
 axum.workspace = true
 tower.workspace = true
-tempfile.workspace = true
 base64.workspace = true
 tokio.workspace = true
 same-file.workspace = true

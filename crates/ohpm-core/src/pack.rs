@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use crate::constants::{HAR_SUFFIX, MY_PACKAGE_JSON};
 use crate::error::{OhpmError, Result};
 use crate::package::Manifest;
+use crate::paths::PackagePath;
 use crate::publish::validate;
+use sha2::{Digest, Sha256};
 
 /// Result of a successful pack.
 #[derive(Debug, Clone)]
@@ -65,12 +67,7 @@ struct IgnoreMatcher {
 }
 
 impl IgnoreMatcher {
-    /// Parse an `.ohpmignore` file (missing file -> empty matcher).
-    fn from_file(path: &Path) -> Result<Self> {
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let text = std::fs::read_to_string(path)?;
+    fn parse(text: &str) -> Self {
         let mut rules = Vec::new();
         for raw in text.lines() {
             let line = raw.trim();
@@ -96,14 +93,12 @@ impl IgnoreMatcher {
                 dir_only,
             });
         }
-        Ok(Self { rules })
+        Self { rules }
     }
 
     /// Whether `rel` (a path relative to the module root) is ignored.
-    fn is_ignored(&self, rel: &str) -> bool {
+    fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
         let mut ignored = false;
-        let is_dir = rel.ends_with('/');
-        let rel = rel.trim_end_matches('/');
         let base = rel.rsplit('/').next().unwrap_or(rel);
         for rule in &self.rules {
             if rule.dir_only && !is_dir {
@@ -119,132 +114,317 @@ impl IgnoreMatcher {
     }
 }
 
-/// Pack the module at `source` into `<flat-name>-<version>.har` in
-/// `output_dir`. `output_dir` is created if needed.
+/// Compatibility entry point using the original file selection rules.
 pub fn pack(source: &Path, output_dir: &Path) -> Result<PackOutcome> {
-    let manifest_path = source.join(MY_PACKAGE_JSON);
-    let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
-        OhpmError::new(
-            "ManifestNotFound",
-            format!("No {} found in \"{}\": {e}", MY_PACKAGE_JSON, source.display()),
-        )
-    })?;
-    let manifest = Manifest::from_json5(&text)?;
-    validate::validate_manifest_basics(&manifest)?;
-
-    let flat_name = manifest.name.replace('/', "-").replace('@', "");
-    let har_path = output_dir.join(format!("{flat_name}-{}{}", manifest.version, HAR_SUFFIX));
-    if let Some(parent) = har_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let matcher = IgnoreMatcher::from_file(&source.join(".ohpmignore"))?;
-    let files = collect_files(source, &matcher)?;
-
-    let f = File::create(&har_path)?;
-    let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
-    let mut tar = tar::Builder::new(enc);
-    let mut size_bytes = 0u64;
-    for (rel, abs) in &files {
-        let entry_path = format!("package/{rel}");
-        tar.append_path_with_name(abs, &entry_path)
-            .map_err(|e| OhpmError::new("PackWriteError", format!("{entry_path}: {e}")))?;
-        size_bytes += std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
-    }
-    let enc = tar.into_inner().map_err(|e| OhpmError::new("PackWriteError", e.to_string()))?;
-    enc.finish()
-        .map_err(|e| OhpmError::new("PackWriteError", e.to_string()))?;
-
-    Ok(PackOutcome {
-        har_path,
-        entry_count: files.len(),
-        size_bytes,
-        name: manifest.name,
-        version: manifest.version,
-    })
+    PackOptions::default().pack(source, output_dir)
 }
 
-/// Recursively collect the files to pack, sorted for deterministic output.
-///
-/// Symlinks are **resolved to real files**: the target's content is included
-/// under the symlink's path as a regular file, so the har always contains the
-/// actual data. The source files are never modified. Directory symlinks are
-/// followed with a cycle guard (a symlink pointing to a dir already on the
-/// current walk chain is skipped); broken symlinks are skipped with a warning.
-fn collect_files(source: &Path, matcher: &IgnoreMatcher) -> Result<Vec<(String, PathBuf)>> {
-    let mut out = BTreeMap::new();
-    let mut chain: Vec<PathBuf> = Vec::new();
-    if let Ok(canon) = source.canonicalize() {
-        chain.push(canon);
-    }
-    walk(source, "", matcher, &mut out, &mut chain)?;
-    Ok(out.into_iter().collect())
+/// Additional exclusions are opt-in for compatibility with existing packages.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct PackOptions {
+    /// Skip local environment and registry settings at every depth.
+    pub exclude_local_config: bool,
+    /// Skip registry credentials, key files and keystores by name.
+    pub exclude_credentials: bool,
+    /// Skip the output subtree when it is distinct from the module root.
+    pub exclude_output_dir: bool,
 }
 
-fn walk(
-    dir: &Path,
-    prefix: &str,
-    matcher: &IgnoreMatcher,
-    out: &mut BTreeMap<String, PathBuf>,
-    chain: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let entries = std::fs::read_dir(dir)?;
-    let mut children: Vec<_> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    children.sort();
-    for path in children {
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // Tar entries must use '/' separators on every platform.
-        let rel = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let meta = std::fs::symlink_metadata(&path)?;
+impl PackOptions {
+    /// Inspect a package without creating directories, files or a cache.
+    pub fn preview(&self, source: &Path, output_dir: &Path) -> Result<PackPlan> {
+        let source = PackagePath::canonicalize(source)?;
+        let output = std::path::absolute(output_dir)?;
+        let inventory = Inventory::scan(&source, &output, self)?;
+        let fingerprints = inventory.fingerprints()?;
+        Ok(PackPlan {
+            source,
+            output,
+            options: self.clone(),
+            inventory,
+            fingerprints,
+        })
+    }
 
-        if meta.file_type().is_symlink() {
-            // Resolve the symlink to its target so the package contains the
-            // real file (the source symlink is left untouched).
-            let Some(target) = path.canonicalize().ok() else {
-                log::warn!("skip broken symlink {} while packing", path.display());
-                continue;
-            };
-            if target.is_dir() {
-                if EXCLUDED_DIRS.contains(&name.as_str()) || matcher.is_ignored(&format!("{rel}/"))
-                {
-                    continue;
-                }
-                if chain.iter().any(|c| c == &target) {
-                    log::warn!("skip cyclic symlink {} while packing", path.display());
-                    continue;
-                }
-                chain.push(target.clone());
-                walk(&target, &rel, matcher, out, chain)?;
-                chain.pop();
-            } else {
-                if excluded_file(&name) || matcher.is_ignored(&rel) {
-                    continue;
-                }
-                out.insert(rel, target);
-            }
-        } else if meta.is_dir() {
-            if EXCLUDED_DIRS.contains(&name.as_str()) || matcher.is_ignored(&format!("{rel}/")) {
-                continue;
-            }
-            walk(&path, &rel, matcher, out, chain)?;
-        } else {
-            if excluded_file(&name) || matcher.is_ignored(&rel) {
-                continue;
-            }
-            out.insert(rel, path);
+    /// Pack immediately using the same selection as preview, without a review interval.
+    pub fn pack(&self, source: &Path, output_dir: &Path) -> Result<PackOutcome> {
+        Inventory::scan(&PackagePath::canonicalize(source)?, output_dir, self)?.write()
+    }
+
+    fn sensitive(&self, name: &str) -> Option<Exclusion> {
+        if !self.exclude_local_config && !self.exclude_credentials {
+            return None;
         }
+        let name = name.to_ascii_lowercase();
+        let rc = matches!(
+            name.as_str(),
+            ".ohpmrc" | ".npmrc" | ".yarnrc" | ".yarnrc.yml"
+        );
+        if self.exclude_local_config
+            && (rc
+                || matches!(name.as_str(), "local.properties" | ".env")
+                || name.starts_with(".env."))
+        {
+            return Some(Exclusion::LocalConfig);
+        }
+        if self.exclude_credentials
+            && (rc
+                || matches!(
+                    name.as_str(),
+                    ".netrc"
+                        | "_netrc"
+                        | ".ssh"
+                        | ".git-credentials"
+                        | "id_rsa"
+                        | "id_ed25519"
+                        | "id_ecdsa"
+                )
+                || [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"]
+                    .iter()
+                    .any(|ext| name.ends_with(ext)))
+        {
+            return Some(Exclusion::Credentials);
+        }
+        None
     }
-    Ok(())
+}
+
+/// Reason an entry or an entire subtree was skipped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Exclusion {
+    BuiltIn,
+    IgnoreFile,
+    LocalConfig,
+    Credentials,
+    OutputDirectory,
+    BrokenLink,
+    Cycle,
+}
+
+/// Immutable selection and input fingerprints for a confirmation dialog.
+#[derive(Debug)]
+pub struct PackPlan {
+    source: PathBuf,
+    output: PathBuf,
+    options: PackOptions,
+    inventory: Inventory,
+    fingerprints: BTreeMap<String, [u8; 32]>,
+}
+
+impl PackPlan {
+    /// Sorted archive entry names including the package/ prefix.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.inventory.files.keys().map(String::as_str)
+    }
+
+    /// Module-relative paths. An excluded directory represents its entire subtree.
+    pub fn excluded(&self) -> &BTreeMap<String, Exclusion> {
+        &self.inventory.excluded
+    }
+
+    /// Destination of the reviewed archive.
+    pub fn har_path(&self) -> &Path {
+        &self.inventory.har_path
+    }
+
+    /// Revalidate inputs before publishing a complete archive.
+    pub fn write(self) -> Result<PackOutcome> {
+        let stale = || {
+            OhpmError::new(
+                "PackPlanStale",
+                "Pack inputs changed. Preview the module again.",
+            )
+        };
+        let current = Inventory::scan(&self.source, &self.output, &self.options)
+            .map_err(|e| stale().with_detail(&e.to_string()))?;
+        if current != self.inventory
+            || current.fingerprints().map_err(|_| stale())? != self.fingerprints
+        {
+            return Err(stale());
+        }
+        current.write()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Inventory {
+    name: String,
+    version: String,
+    har_path: PathBuf,
+    files: BTreeMap<String, PathBuf>,
+    excluded: BTreeMap<String, Exclusion>,
+    manifest_hash: [u8; 32],
+    ignore_hash: [u8; 32],
+}
+
+impl Inventory {
+    fn scan(source: &Path, output: &Path, options: &PackOptions) -> Result<Self> {
+        let manifest_path = source.join(MY_PACKAGE_JSON);
+        let text = std::fs::read_to_string(&manifest_path).map_err(|e| {
+            OhpmError::new(
+                "ManifestNotFound",
+                format!(
+                    "No {} found in \"{}\": {e}",
+                    MY_PACKAGE_JSON,
+                    source.display()
+                ),
+            )
+        })?;
+        let manifest = Manifest::from_json5(&text)?;
+        validate::validate_manifest_basics(&manifest)?;
+        let flat_name = manifest.name.replace('/', "-").replace('@', "");
+        let ignore = source.join(".ohpmignore");
+        let rules = match std::fs::read_to_string(&ignore) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let matcher = IgnoreMatcher::parse(&rules);
+        let mut inventory = Inventory {
+            har_path: output.join(format!("{flat_name}-{}{}", manifest.version, HAR_SUFFIX)),
+            name: manifest.name,
+            version: manifest.version,
+            files: BTreeMap::new(),
+            excluded: BTreeMap::new(),
+            manifest_hash: Sha256::digest(text).into(),
+            ignore_hash: Sha256::digest(rules).into(),
+        };
+        let excluded_output = if options.exclude_output_dir && output.exists() {
+            let dir = PackagePath::canonicalize(output)?;
+            (!source.starts_with(&dir)).then_some(dir)
+        } else {
+            None
+        };
+        let mut walker = Walker {
+            options,
+            matcher,
+            inventory: &mut inventory,
+            excluded_output,
+            chain: vec![source.to_owned()],
+        };
+        walker.walk(source, "")?;
+        Ok(inventory)
+    }
+
+    fn fingerprints(&self) -> Result<BTreeMap<String, [u8; 32]>> {
+        self.files
+            .iter()
+            .map(|(entry, path)| {
+                let mut hash = Sha256::new();
+                std::io::copy(&mut File::open(path)?, &mut hash)?;
+                Ok((entry.clone(), hash.finalize().into()))
+            })
+            .collect()
+    }
+
+    fn write(self) -> Result<PackOutcome> {
+        let parent = self.har_path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        let enc = flate2::write::GzEncoder::new(temp.as_file_mut(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        let mut size_bytes = 0;
+        for (entry, path) in &self.files {
+            let mut file = File::open(path)?;
+            size_bytes += file.metadata()?.len();
+            tar.append_file(entry, &mut file)
+                .map_err(|e| OhpmError::new("PackWriteError", format!("{entry}: {e}")))?;
+        }
+        tar.into_inner()?.finish()?;
+        temp.persist(&self.har_path)
+            .map_err(|e| OhpmError::new("PackWriteError", e.error.to_string()))?;
+        Ok(PackOutcome {
+            har_path: self.har_path,
+            entry_count: self.files.len(),
+            size_bytes,
+            name: self.name,
+            version: self.version,
+        })
+    }
+}
+
+struct Walker<'a> {
+    options: &'a PackOptions,
+    inventory: &'a mut Inventory,
+    matcher: IgnoreMatcher,
+    excluded_output: Option<PathBuf>,
+    chain: Vec<PathBuf>,
+}
+
+impl Walker<'_> {
+    fn walk(&mut self, dir: &Path, prefix: &str) -> Result<()> {
+        let mut children = std::fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        children.sort();
+        for path in children {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| OhpmError::new("PackPathError", "Archive names must be UTF-8"))?;
+            let rel = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let meta = std::fs::symlink_metadata(&path)?;
+            let target = if meta.file_type().is_symlink() {
+                let Ok(target) = PackagePath::canonicalize(&path) else {
+                    log::warn!("skip broken symlink {rel} while packing");
+                    self.inventory.excluded.insert(rel, Exclusion::BrokenLink);
+                    continue;
+                };
+                target
+            } else {
+                path.clone()
+            };
+            let is_dir = target.is_dir();
+            let reason = if self
+                .excluded_output
+                .as_ref()
+                .is_some_and(|out| target.starts_with(out))
+            {
+                Some(Exclusion::OutputDirectory)
+            } else if let Some(reason) = self.options.sensitive(name).or_else(|| {
+                target
+                    .strip_prefix(&self.chain[0])
+                    .unwrap_or(&target)
+                    .components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .find_map(|n| self.options.sensitive(n))
+            }) {
+                Some(reason)
+            } else if (is_dir && EXCLUDED_DIRS.contains(&name)) || (!is_dir && excluded_file(name))
+            {
+                Some(Exclusion::BuiltIn)
+            } else if self.matcher.is_ignored(&rel, is_dir) {
+                Some(Exclusion::IgnoreFile)
+            } else if is_dir && self.chain.contains(&target) {
+                Some(Exclusion::Cycle)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.inventory.excluded.insert(rel, reason);
+            } else if is_dir {
+                self.chain.push(target.clone());
+                self.walk(&target, &rel)?;
+                self.chain.pop();
+            } else if target.is_file() {
+                self.inventory
+                    .files
+                    .insert(format!("package/{rel}"), target);
+            } else {
+                return Err(OhpmError::new(
+                    "PackPathError",
+                    format!("{rel}: expected a regular file"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
