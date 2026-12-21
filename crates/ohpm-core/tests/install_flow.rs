@@ -804,6 +804,42 @@ async fn update_moves_to_new_version() {
 }
 
 #[tokio::test]
+async fn save_preserves_json5_source() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::new();
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (registry, _) = sample_registry(work.path());
+    let (addr, _, _) = spawn_mock(registry).await;
+    let cfg = load_config(home.path(), &addr, cache.path());
+    let client = RegistryClient::from_config(&cfg).unwrap();
+    let original = "// 工程\r\n{\r\n  name:'entry', version:'1.0.0',\r\n  extra:[{text:'}, //'}],\r\n  dependencies: {\r\n    unittest: '1.0.0', // keep\r\n  },\r\n}\r\n";
+    for lockfile_only in [false, true] {
+        let prefix = work.path().join(format!("entry-{lockfile_only}"));
+        std::fs::create_dir_all(&prefix).unwrap();
+        let path = prefix.join("oh-package.json5");
+        std::fs::write(&path, original).unwrap();
+        let opts = InstallOptions {
+            lockfile_only,
+            ..Default::default()
+        };
+        let args = ["@ohos/foo".to_string()];
+        run_install(&cfg, &prefix, &args, &opts).await.unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        let new_entry = "    \"@ohos/foo\": \"^1.2.3\",\r\n";
+        assert_eq!(after.replace(new_entry, ""), original);
+        assert!(after.contains(new_entry));
+        if !lockfile_only {
+            ohpm_core::install::uninstall(&client, &cfg, &prefix, &args, &opts)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+}
+
+#[tokio::test]
 async fn uninstall_removes_package() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     init_test_logger();
