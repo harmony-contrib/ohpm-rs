@@ -60,6 +60,24 @@ Commands:
   doctor      Verify the native development environment
 ```
 
+## Reproducible installs
+
+Run `ohpm-rs install --frozen-lockfile` in CI after committing the v3
+lockfile. It requires the configured per-module or unified project lock.
+A missing, incomplete or changed resolution fails before lifecycle hooks,
+downloads and store writes. Matching installs may download pinned artifacts.
+The package manager leaves the manifest and lockfile untouched.
+
+Use `install --lockfile-only` separately to regenerate a lock for review.
+Frozen installs reject package arguments and `--lockfile-only`. Workspace
+selections check all selected members before installing any of them.
+
+Rust callers can set `InstallOptions { frozen_lockfile: true, ..Default::default() }`
+or call `ohpm_core::install::check_frozen_lockfile` for validation alone.
+A v3 lock records a shared specifier map. Changes that leave all resolved
+entries identical, such as moving a declaration between groups, cannot be
+distinguished from that map alone.
+
 ## Creating packages and projects (`init`)
 
 `ohpm-rs init` writes an `oh-package.json5` by default and can scaffold a

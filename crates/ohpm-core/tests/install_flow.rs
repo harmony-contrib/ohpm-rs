@@ -1200,6 +1200,21 @@ async fn unified_lockfile_merges_modules() {
     let entry_pkg = &record["packages"]["entry@file:entry"];
     assert!(entry_pkg.is_object(), "depended module root recorded: {:?}", record["packages"]);
     assert_eq!(entry_pkg["storePath"], "entry");
+
+    let frozen = InstallOptions {
+        frozen_lockfile: true,
+        ..opts
+    };
+    let path = prefix.join("oh-package-lock.json5");
+    let before = std::fs::read(&path).unwrap();
+    install(&client, &cfg, &prefix, &[], &frozen).await.unwrap();
+    write_manifest(&prefix.join("entry"), "{unittest:'1.0.0'}", "{}");
+    let err = install(&client, &cfg, &prefix, &[], &frozen)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "FrozenLockfileError");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!prefix.join("entry/oh-package-lock.json5").exists());
 }
 
 #[tokio::test]
@@ -1285,4 +1300,76 @@ async fn hsp_bundle_app_places_hsp_file() {
         .await
         .unwrap_err();
     assert_eq!(err.code, "NotFoundHspFileByRegistryTgz");
+}
+
+#[tokio::test]
+async fn frozen_install_checks_before_hooks_and_downloads() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::new();
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (registry, _) = sample_registry(work.path());
+    let (addr, _, capture) = spawn_mock(registry).await;
+    let cfg = load_config(home.path(), &addr, cache.path());
+    let prefix = work.path().join("entry");
+    std::fs::create_dir_all(&prefix).unwrap();
+    let path = prefix.join("oh-package.json5");
+    let lock = prefix.join("oh-package-lock.json5");
+    let manifest = "{name:'entry',version:'1.0.0',dependencies:{'@ohos/foo':'^1.2.0'},hooks:{preInstall:'echo ran > ran'}}";
+    std::fs::write(&path, manifest).unwrap();
+    let frozen = InstallOptions {
+        frozen_lockfile: true,
+        ..Default::default()
+    };
+    let err = run_install(&cfg, &prefix, &[], &frozen).await.unwrap_err();
+    assert_eq!(err.code, "FrozenLockfileError");
+    assert!(!lock.exists());
+    assert!(capture.lock().unwrap().packument_gets.is_empty());
+
+    let generate = InstallOptions {
+        lockfile_only: true,
+        ..Default::default()
+    };
+    run_install(&cfg, &prefix, &[], &generate).await.unwrap();
+    let original = format!("// committed\n{}", std::fs::read_to_string(&lock).unwrap());
+    std::fs::write(&lock, &original).unwrap();
+    let conflicts = InstallOptions {
+        lockfile_only: true,
+        ..frozen.clone()
+    };
+    assert!(run_install(&cfg, &prefix, &[], &conflicts).await.is_err());
+    assert!(run_install(&cfg, &prefix, &["unittest".into()], &frozen)
+        .await
+        .is_err());
+    for changed in [
+        manifest.replace("^1.2.0", "~1.2.0"),
+        manifest.replace("'@ohos/foo':'^1.2.0'", ""),
+    ] {
+        std::fs::write(&path, &changed).unwrap();
+        let err = run_install(&cfg, &prefix, &[], &frozen).await.unwrap_err();
+        assert_eq!(err.code, "FrozenLockfileError", "{err}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    }
+    std::fs::write(&path, manifest).unwrap();
+    for invalid in [
+        "{}".to_owned(),
+        original.replace("@ohos/bar@^1.0.0", "@ohos/bar@~1.0.0"),
+    ] {
+        std::fs::write(&lock, &invalid).unwrap();
+        let err = run_install(&cfg, &prefix, &[], &frozen).await.unwrap_err();
+        assert_eq!(err.code, "FrozenLockfileError", "{err}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), invalid);
+    }
+    assert!(!prefix.join("ran").exists());
+    assert!(!prefix.join("oh_modules").exists());
+    assert!(capture.lock().unwrap().tarball_gets.is_empty());
+    std::fs::write(&lock, &original).unwrap();
+    run_install(&cfg, &prefix, &[], &frozen).await.unwrap();
+    assert!(prefix.join("ran").exists());
+    assert!(prefix.join("oh_modules/@ohos/foo").exists());
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), manifest);
+    assert_eq!(capture.lock().unwrap().packument_gets.len(), 2);
 }

@@ -60,6 +60,8 @@ pub struct InstallOptions {
     /// saved to `oh-package.json5`, matching pnpm's `add --lockfile-only`.
     /// `update` and `uninstall` never set it.
     pub lockfile_only: bool,
+    /// Require a matching lockfile before installing. Never rewrite it.
+    pub frozen_lockfile: bool,
     /// `--all-modules` (update) — act on every module root.
     pub all_modules: bool,
     /// `--tag-filter` (update) — only update tag dependencies whose tag
@@ -91,6 +93,7 @@ impl Default for InstallOptions {
             all: false,
             module_scope: modules::ModuleScope::Project,
             lockfile_only: false,
+            frozen_lockfile: false,
             all_modules: false,
             tag_filter: None,
             prefix: None,
@@ -218,6 +221,11 @@ pub async fn uninstall(
 /// retry_times / retry_interval ranges).
 pub fn valid_cli_options(command: &str, opts: &InstallOptions) -> Result<()> {
     let invalid = |result: String| OhpmError::option_invalid(command, &result);
+    if opts.frozen_lockfile && (opts.lockfile_only || command != "install") {
+        return Err(invalid(
+            " --frozen-lockfile requires install without --lockfile-only".into(),
+        ));
+    }
     if let Some(filter) = &opts.tag_filter {
         regex::Regex::new(filter)
             .map_err(|error| invalid(format!(" - invalid tag-filter regex: {error}")))?;
@@ -301,6 +309,52 @@ async fn run_pipeline(
     opts: &InstallOptions,
     command: InstallCommand,
 ) -> Result<PipelineOutcome> {
+    run_pipeline_inner(client, config, prefix, args, opts, command, false).await
+}
+
+/// Validate an install without running hooks, fetching packages or writing files.
+/// Used to preflight an entire selection of independent workspace members.
+pub async fn check_frozen_lockfile(
+    client: &RegistryClient,
+    config: &Config,
+    prefix: &Path,
+    opts: &InstallOptions,
+) -> Result<()> {
+    let opts = InstallOptions {
+        frozen_lockfile: true,
+        ..opts.clone()
+    };
+    run_pipeline_inner(
+        client,
+        config,
+        prefix,
+        &[],
+        &opts,
+        InstallCommand::Install,
+        true,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn run_pipeline_inner(
+    client: &RegistryClient,
+    config: &Config,
+    prefix: &Path,
+    args: &[String],
+    opts: &InstallOptions,
+    command: InstallCommand,
+    check_only: bool,
+) -> Result<PipelineOutcome> {
+    if opts.frozen_lockfile {
+        valid_cli_options("install", opts)?;
+        if command != InstallCommand::Install || !args.is_empty() {
+            return Err(OhpmError::option_invalid(
+                "install",
+                " --frozen-lockfile only supports install without package arguments",
+            ));
+        }
+    }
     let max_concurrent = opts
         .max_concurrent
         .unwrap_or(config.get_number(types::MAX_CONCURRENT) as u64)
@@ -313,7 +367,11 @@ async fn run_pipeline(
         .unwrap_or(config.get_number(types::RETRY_INTERVAL) as u64);
 
     // 0. cross-process lock (`enable_cross_process_lock`, default off).
-    let _lock = filelock::OhpmLock::acquire(config, prefix).await?;
+    let _lock = if check_only {
+        None
+    } else {
+        filelock::OhpmLock::acquire(config, prefix).await?
+    };
 
     // 1. module roots + project root (build-profile based). The `install_all`
     // config defaults to true (`getModuleRootDirs` reads it too). Target mode
@@ -344,7 +402,7 @@ async fn run_pipeline(
     // 1b. lifecycle hooks — preInstall / preUninstall. `--lockfile-only`
     // performs no install/update/uninstall work, so the hooks are skipped.
     let root_refs: Vec<&std::path::Path> = module_roots.iter().map(|p| p.as_path()).collect();
-    if !opts.lockfile_only {
+    if !opts.lockfile_only && !opts.frozen_lockfile {
         match command {
             InstallCommand::Install | InstallCommand::Update => {
                 hooks::run_hooks(&root_refs, hooks::HookEvent::PreInstall)?;
@@ -366,7 +424,7 @@ async fn run_pipeline(
         .iter()
         .cloned()
         .collect();
-    let resolver = Arc::new(resolver::Resolver::new(
+    let mut resolver = resolver::Resolver::new(
         client.clone(),
         config.clone(),
         project_root.clone(),
@@ -375,7 +433,11 @@ async fn run_pipeline(
         &lock_name,
         unified,
         module_root_set,
-    )?);
+    )?;
+    if opts.frozen_lockfile {
+        resolver.freeze(&module_roots)?;
+    }
+    let resolver = Arc::new(resolver);
     let mut roots: Vec<(PathBuf, Arc<node::Node>)> = Vec::new();
     let mut cli_input_names = Vec::new();
     let handle_cli_on_all = command == InstallCommand::Update && opts.all_modules;
@@ -515,6 +577,19 @@ async fn run_pipeline(
     name_alarm.print()?;
     case_alarm.print();
 
+    if opts.frozen_lockfile {
+        resolver.verify_frozen().await?;
+        if check_only {
+            return Ok(PipelineOutcome {
+                module_roots,
+                installed: 0,
+                cli_input_names,
+            });
+        }
+        hooks::run_hooks(&root_refs, hooks::HookEvent::PreInstall)?;
+        resolver.materialize_frozen_git().await?;
+    }
+
     // 3d. `--lockfile-only`: resolve, save explicitly requested packages, and
     // flush the lockers, then return before the store (4), symlink (5),
     // install-record (6), post-hook (7b), lockfile flush (8) and empty-dir
@@ -577,7 +652,11 @@ async fn run_pipeline(
     // 7. manifest update (command-dependent). Target mode writes the resolved
     // module manifests into `<target>/resolve-conflict/<module>`
     // (`savePackageJsonOfResolveConflict`).
-    if targets.is_target_mod() && command == InstallCommand::Install && opts.save {
+    if targets.is_target_mod()
+        && command == InstallCommand::Install
+        && opts.save
+        && !opts.frozen_lockfile
+    {
         for (module_root, root) in &roots {
             let dir = targets.get_resolve_conflict_path(module_root);
             std::fs::create_dir_all(&dir)?;
@@ -651,7 +730,9 @@ async fn run_pipeline(
     }
 
     // 8. flush the lockers (oh-package-lock.json5).
-    resolver.flush_lockers().await?;
+    if !opts.frozen_lockfile {
+        resolver.flush_lockers().await?;
+    }
 
     // 9. cleanup: empty oh_modules dirs.
     for module_root in &module_roots {

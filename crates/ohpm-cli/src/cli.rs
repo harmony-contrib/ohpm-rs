@@ -174,6 +174,7 @@ pub struct InstallArgs {
     pub experimental_concurrently_safe: bool,
     pub all: bool,
     pub lockfile_only: bool,
+    pub frozen_lockfile: bool,
     pub workspace: bool,
     pub filter: Vec<String>,
     pub prefix: Option<String>,
@@ -634,6 +635,9 @@ fn install_parser() -> impl Parser<InstallArgs> {
     let lockfile_only = long("lockfile-only")
         .help("Resolve dependencies and write the lockfile only.")
         .switch();
+    let frozen_lockfile = long("frozen-lockfile")
+        .help("Require an unchanged lockfile and never rewrite it.")
+        .switch();
     let workspace = long("workspace")
         .help("Install every workspace member.")
         .switch();
@@ -687,6 +691,7 @@ fn install_parser() -> impl Parser<InstallArgs> {
         experimental_concurrently_safe,
         all,
         lockfile_only,
+        frozen_lockfile,
         workspace,
         filter,
         prefix,
