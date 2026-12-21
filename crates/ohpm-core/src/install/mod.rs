@@ -142,17 +142,8 @@ pub async fn install(
     args: &[String],
     opts: &InstallOptions,
 ) -> Result<InstallOutcome> {
-    // `checkInvalidCmdWhileParameterization` — installing named packages is
-    // forbidden while the project is parameterized.
-    let project_root = opts.module_scope.project_root(prefix);
-    let parameterized = parameter::Parameterization::setup(config, &project_root, opts.parameter_file.as_deref())?
-        .is_some();
-    if parameterized && !args.is_empty() {
-        return Err(OhpmError::new(
-            "ParameterizationForbiddenInstallError",
-            "The \"ohpm install <pkg>\" command cannot be executed when the \"parameterFile\" is configured.",
-        ));
-    }
+    // The pipeline checks each requested name against the source declarations
+    // before resolution. Other dependencies can still use parameterFile.
     let outcome = run_pipeline(client, config, prefix, args, opts, InstallCommand::Install).await?;
     Ok(InstallOutcome {
         module_roots: outcome.module_roots,

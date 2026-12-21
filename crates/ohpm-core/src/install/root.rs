@@ -188,22 +188,20 @@ pub fn handle_cli_input(
             Some(n) => n,
             None => return Err(OhpmError::install_invalid_cli_input_pkg(&parsed.raw)),
         };
+        if opts.save && command != InstallCommand::Update {
+            if let Some(req) = root.requirements.get(&name) {
+                let protected = protected_spec(&req.spec)
+                    || match parameter {
+                        Some(p) => !p.can_modify(&prefix.join(MY_PACKAGE_JSON), &name)?,
+                        None => false,
+                    };
+                if protected {
+                    return Err(protected_error(&name, command == InstallCommand::Install));
+                }
+            }
+        }
         match command {
             InstallCommand::Install => {
-                // `canModify` — an existing entry whose value is parameterized
-                // cannot be rewritten by the CLI.
-                if root.requirements.contains_key(&name) {
-                    if let Some(p) = parameter {
-                        if !p.can_modify(&prefix.join(MY_PACKAGE_JSON), &name)? {
-                            return Err(OhpmError::new(
-                                "ParameterizationForbiddenInstallError",
-                                format!(
-                                    "The \"ohpm install {name}\" command cannot be executed when the \"parameterFile\" is configured."
-                                ),
-                            ));
-                        }
-                    }
-                }
                 if opts.save {
                     names.push(name.clone());
                     update_dependencies(root, &name, &parsed.raw_spec, opts);
@@ -227,16 +225,6 @@ pub fn handle_cli_input(
             }
             InstallCommand::Uninstall => {
                 if root.requirements.contains_key(&name) {
-                    if let Some(p) = parameter {
-                        if !p.can_modify(&prefix.join(MY_PACKAGE_JSON), &name)? {
-                            return Err(OhpmError::new(
-                                "ParameterizationForbiddenUninstallError",
-                                format!(
-                                    "The \"uninstall\" command cannot be executed when the \"parameterFile\" is configured."
-                                ),
-                            ));
-                        }
-                    }
                     root.requirements.remove(&name);
                 } else {
                     log::warn!(
@@ -344,9 +332,24 @@ fn relative_slash(from: &Path, to: &Path) -> String {
     }
 }
 
-/// `updatePkgJson.js` — rewrite the manifest's dependency maps when changed;
-/// parameterized manifests (`${`) are skipped. `requirements` is the
-/// post-`updateCommandLineInputDependencies` root requirement map.
+fn protected_spec(spec: &str) -> bool {
+    spec.starts_with(crate::install::parameter::PREFIX_PARAMETER)
+        || spec.split_once("${").is_some_and(|(_, tail)| tail.contains('}'))
+}
+
+fn protected_error(name: &str, install: bool) -> OhpmError {
+    let code = if install {
+        "ParameterizationForbiddenInstallError"
+    } else {
+        "ParameterizationForbiddenUninstallError"
+    };
+    OhpmError::new(
+        code,
+        format!("Cannot edit parameterized dependency '{name}' in {MY_PACKAGE_JSON}."),
+    )
+}
+
+/// Save changed dependency declarations, preserving parameter references.
 ///
 /// `cli_input_names` is `Some` for INSTALL (empty means "don't write") and
 /// `None` for UPDATE/UNINSTALL (always write, like the reference's `undefined`).
@@ -368,10 +371,6 @@ pub fn update_pkg_json(
         return Ok(false);
     }
     let text = std::fs::read_to_string(&path)?;
-    if text.contains("${") {
-        // Parameterized manifest — the reference refuses to rewrite it.
-        return Ok(false);
-    }
     let mut manifest: serde_json::Value = json5::from_str(&text)?;
     let filter = |t: DepType| -> BTreeMap<String, String> {
         requirements
@@ -394,6 +393,34 @@ pub fn update_pkg_json(
     let old_deps = manifest.get("dependencies");
     let old_dev = manifest.get("devDependencies");
     let old_dynamic = manifest.get("dynamicDependencies");
+    // The graph contains substituted values. Restore the original reference
+    // when editing another dependency, including during update/uninstall.
+    let (mut deps, mut dev_deps, mut dynamic_deps) = (deps, dev_deps, dynamic_deps);
+    for (old, next) in [
+        (old_deps, &mut deps),
+        (old_dev, &mut dev_deps),
+        (old_dynamic, &mut dynamic_deps),
+    ] {
+        let Some(map) = old.and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for (name, value) in map {
+            let Some(spec) = value.as_str() else {
+                continue;
+            };
+            if cli_input_names.is_some_and(|names| !names.contains(name)) {
+                next.insert(name.clone(), spec.to_owned());
+                continue;
+            }
+            if !protected_spec(spec) {
+                continue;
+            };
+            if cli_input_names.is_some() || !requirements.contains_key(name) {
+                return Err(protected_error(name, cli_input_names.is_some()));
+            }
+            next.insert(name.clone(), spec.to_owned());
+        }
+    }
     if unchanged(old_deps, &deps)
         && unchanged(old_dev, &dev_deps)
         && unchanged(old_dynamic, &dynamic_deps)
@@ -513,7 +540,7 @@ mod tests {
         let written2 = update_pkg_json(dir.path(), &root.requirements, &opts, Some(&names)).unwrap();
         assert!(!written2);
 
-        // Parameterized manifests are skipped.
+        // A placeholder outside the dependency groups does not block saving.
         let param = dir.path().join("param");
         fs::create_dir_all(&param).unwrap();
         fs::write(
@@ -530,7 +557,7 @@ mod tests {
                 dep_type: DepType::Prod,
             },
         );
-        assert!(!update_pkg_json(&param, &root2.requirements, &opts, Some(&names2)).unwrap());
+        assert!(update_pkg_json(&param, &root2.requirements, &opts, Some(&names2)).unwrap());
     }
 }
 

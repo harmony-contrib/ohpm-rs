@@ -992,6 +992,49 @@ async fn version_conflict_resolves_to_max() {
 }
 
 #[tokio::test]
+async fn save_distinguishes_placeholders_from_protected_dependencies() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::new();
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (registry, _) = sample_registry(work.path());
+    let (addr, _, _) = spawn_mock(registry).await;
+    let cfg = load_config(home.path(), &addr, cache.path());
+    for lockfile_only in [false, true] {
+        let prefix = work.path().join(format!("entry-{lockfile_only}"));
+        std::fs::create_dir_all(&prefix).unwrap();
+        let path = prefix.join("oh-package.json5");
+        let lock = prefix.join("oh-package-lock.json5");
+        std::fs::write(
+            &path,
+            "// example ${VERSION}\n{name:'entry',version:'1.0.0',description:'${DOC}'}",
+        )
+        .unwrap();
+        let opts = InstallOptions {
+            lockfile_only,
+            ..Default::default()
+        };
+        let args = ["unittest".into()];
+        run_install(&cfg, &prefix, &args, &opts).await.unwrap();
+        let saved: Value = json5::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["dependencies"]["unittest"], "^1.0.0");
+        assert_eq!(saved["description"], "${DOC}");
+        let before = std::fs::read(&lock).unwrap();
+        for spec in ["${VERSION}", "@param:versions.test"] {
+            let protected =
+                format!("{{name:'entry',version:'1.0.0',dependencies:{{unittest:'{spec}'}}}}");
+            std::fs::write(&path, &protected).unwrap();
+            let err = run_install(&cfg, &prefix, &args, &opts).await.unwrap_err();
+            assert_eq!(err.code, "ParameterizationForbiddenInstallError");
+            assert!(err.message.contains("unittest"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), protected);
+            assert_eq!(std::fs::read(&lock).unwrap(), before);
+        }
+    }
+}
+
+#[tokio::test]
 async fn parameterized_install_substitutes_deps() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     init_test_logger();
@@ -1028,11 +1071,21 @@ async fn parameterized_install_substitutes_deps() {
     let specifiers = lock["specifiers"].as_object().unwrap();
     assert_eq!(specifiers["@ohos/foo@^1.2.0"], "@ohos/foo@1.2.3");
 
-    // `ohpm install <pkg>` with a parameterized project is forbidden.
-    let err = run_install(&cfg, &prefix, &["@ohos/bar".to_string()], &InstallOptions::default())
+    // Only the declaration supplied by the parameter file is protected.
+    let before = std::fs::read(prefix.join("oh-package-lock.json5")).unwrap();
+    let err = run_install(&cfg, &prefix, &["@ohos/foo".into()], &InstallOptions::default())
         .await
         .unwrap_err();
     assert_eq!(err.code, "ParameterizationForbiddenInstallError");
+    assert_eq!(std::fs::read(prefix.join("oh-package-lock.json5")).unwrap(), before);
+    run_install(&cfg, &prefix, &["unittest".into()], &InstallOptions::default())
+        .await
+        .unwrap();
+    let saved: Value = json5::from_str(
+        &std::fs::read_to_string(prefix.join("oh-package.json5")).unwrap(),
+    ).unwrap();
+    assert_eq!(saved["dependencies"]["@ohos/foo"], "@param:deps.foo");
+    assert_eq!(saved["dependencies"]["unittest"], "^1.0.0");
 
     // The CLI `--parameter-file` option overrides the manifest field.
     let prefix2 = work.path().join("entry2");
